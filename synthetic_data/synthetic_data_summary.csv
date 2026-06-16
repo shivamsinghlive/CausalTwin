@@ -1,0 +1,26 @@
+Metric,Value,Description
+N Patients,100.0,Number of patients in dataset
+N Timesteps,12.0,Months of follow-up per patient
+Total Records,1200.0,Total rows in data
+True Causal Effect,-0.5,TRUE treatment effect (what we're trying to find)
+Confounding Strength,0.8,How strong is the hidden confounder?
+X_0_mean,0.05469999834895134,Mean value of X_0
+X_0_std,1.0616999864578247,Std dev of X_0
+X_1_mean,0.09390000253915787,Mean value of X_1
+X_1_std,1.0688999891281128,Std dev of X_1
+X_2_mean,0.008799999952316284,Mean value of X_2
+X_2_std,1.032099962234497,Std dev of X_2
+X_3_mean,0.03550000116229057,Mean value of X_3
+X_3_std,1.0479999780654907,Std dev of X_3
+X_4_mean,0.04699999839067459,Mean value of X_4
+X_4_std,1.0465999841690063,Std dev of X_4
+X_5_mean,0.045899998396635056,Mean value of X_5
+X_5_std,1.0707000494003296,Std dev of X_5
+X_6_mean,0.033900000154972076,Mean value of X_6
+X_6_std,1.0648000240325928,Std dev of X_6
+A_treatment_mean,-0.095,Mean value of A_treatment
+A_treatment_std,0.5427,Std dev of A_treatment
+Y_outcome_mean,0.5149999856948853,Mean value of Y_outcome
+Y_outcome_std,0.5,Std dev of Y_outcome
+U_hidden_mean,0.053199999034404755,Mean value of U_hidden
+U_hidden_std,0.46860000491142273,Std dev of U_hidden

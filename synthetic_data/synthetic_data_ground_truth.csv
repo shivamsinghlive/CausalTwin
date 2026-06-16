@@ -1,0 +1,5 @@
+From,To,Type,Description
+U_hidden,X_0,Confounding,Hidden severity affects patient characteristics
+U_hidden,A_treatment,Confounding,Hidden severity affects treatment choice
+X_0,Y_outcome,Effect,Patient characteristics affect outcome
+A_treatment,Y_outcome,Causal,TREATMENT EFFECT on outcome (this is what we want to find)
