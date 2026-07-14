@@ -1,0 +1,391 @@
+%=============================================================================
+%  CausalTwin -- SIMPLIFIED / PLAIN-LANGUAGE VERSION
+%
+%  Purpose: a readable companion to main.tex for a non-statistics / non-ML
+%  teammate who is writing the abstract and introduction. Same facts and the
+%  same numbers as the full paper, but the heavy math is replaced with plain
+%  explanations, and a metrics glossary is included so every number is legible.
+%
+%  Format: approximates the AAAI two-column camera-ready look using only
+%  standard LaTeX packages, so it compiles anywhere. For an actual AAAI
+%  submission, drop in the official aaai2026.sty + aaai.bst from the AAAI
+%  author kit and replace the geometry/font block below with \usepackage{aaai2026}.
+%
+%  Compile:  pdflatex simplepaper && bibtex simplepaper && pdflatex simplepaper && pdflatex simplepaper
+%=============================================================================
+\documentclass[letterpaper,10pt,twocolumn]{article}
+
+% --- AAAI-like page geometry (text ~7in wide, two columns) -------------------
+\usepackage[letterpaper,margin=0.75in]{geometry}
+\setlength{\columnsep}{0.3125in}
+
+% --- AAAI uses Times throughout ---------------------------------------------
+\usepackage{times}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tcolorbox}
+\usepackage{enumitem}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+
+\pagestyle{empty}   % AAAI camera-ready has no page numbers
+
+\newtcolorbox{keybox}[1]{colback=blue!4,colframe=blue!40,title=#1,
+  fonttitle=\bfseries,left=4pt,right=4pt,top=3pt,bottom=3pt,boxsep=2pt}
+\newtcolorbox{plainbox}[1]{colback=gray!6,colframe=gray!45,title=#1,
+  fonttitle=\bfseries,left=4pt,right=4pt,top=3pt,bottom=3pt,boxsep=2pt}
+
+\title{\textbf{\Large CausalTwin: A Framework for Generating\\
+Trustworthy ``What-If'' Patient Data}\\[4pt]
+\large\normalfont Learning cause and effect from patient histories to build a
+simulator you can safely intervene on\\[2pt]
+\small\textit{(Plain-language version for abstract/intro drafting. Numbers match
+the full paper.)}}
+\author{Rohini Machavolu\thanks{Northeastern University,
+\texttt{machavolu.r@northeastern.edu}} \and \textit{[advisor]} \and \textit{[collaborators]}}
+\date{}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+%=============================================================================
+\begin{abstract}
+\noindent A patient ``digital twin'' is a model of a patient you can experiment
+on: you ask ``what would happen to this person under a different treatment?''
+without touching a real patient. Such twins could help plan care and could
+produce shareable, privacy-safe synthetic health data. The catch is that almost
+all synthetic-data methods are built and graded on one thing: how closely the
+fake data \emph{looks like} the real data. But looking realistic is not the same
+as answering a what-if question correctly. In real hospital data, sicker
+patients get more aggressive treatment, so treatment and outcome are tangled
+together (``confounded''). A model that faithfully copies the data also copies
+that tangle, and then gives the \emph{wrong} answer to ``what if we had treated
+differently?''
+
+\smallskip\noindent We present \textbf{CausalTwin}, which treats building a twin
+as a \emph{cause-and-effect} problem instead of a copy-the-data problem. It
+(1)~figures out the cause-and-effect wiring in patient histories, (2)~builds a
+simulator in which each variable is driven only by its real causes, so flipping
+a treatment changes exactly what it should, (3)~produces what-if trajectories
+\emph{with an honest measure of its own uncertainty}, and (4)~grades itself with
+a broad battery of tests. Because grading what-if accuracy requires knowing the
+true what-if answer, which no fully real dataset can give, we test on two
+simulators with known ground truth and on a standard benchmark built from
+\emph{real} patient characteristics (IHDP), always on patients the model never
+saw. Every part of the pipeline is checked by an automated test.
+
+\smallskip\noindent CausalTwin estimates treatment effects far more accurately
+than standard correlation-based methods, and, crucially, when its assumptions
+break it becomes \emph{visibly} wrong instead of confidently wrong. As one
+example use, it can flag when a treatment helps one patient group less than
+another, a gap that an ordinary statistical check gets backwards.
+\end{abstract}
+
+%=============================================================================
+\begin{keybox}{The one-paragraph version (for the intro writer)}
+\small Most ``synthetic patient'' models are judged on looking realistic, but
+looking realistic does not make their ``what-if'' answers correct, because real
+medical data is confounded (sicker patients get treated more). CausalTwin fixes
+this by learning the actual cause-and-effect structure first and building the
+simulator on top of it, so interventions are done correctly by construction. It
+is more accurate than standard baselines, it is honest about its own uncertainty
+and its own failures, and every step is backed by an automated correctness test.
+\end{keybox}
+
+%=============================================================================
+\section{Why This Work Is Different}
+Three things make this paper stand out; the intro should lead with these.
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt]
+  \item \textbf{Correctness you can check, not just claim.} Causal pipelines are
+        famous for looking right while being subtly broken (a learned graph that
+        is never actually used; a ``hidden'' confounder that secretly leaks into
+        the model). We turn every such property into an \emph{automated test}
+        that fails loudly if violated. The framework is verifiable, not merely
+        plausible.
+  \item \textbf{Honest failure instead of silent failure.} When its assumptions
+        hold, CausalTwin is accurate. When they are violated (a truly hidden
+        confounder), its error grows in a \emph{measurable, predictable} way
+        rather than staying falsely low. A trustworthy tool should be able to
+        say ``I am now unreliable,'' and this one can.
+  \item \textbf{It answers questions correlation cannot.} Because it produces
+        genuine what-ifs, it can ask things a look-alike model structurally
+        cannot, for example, ``does this treatment causally help group A less
+        than group B?'' A purely correlational check gets that question
+        backwards; CausalTwin gets the direction right.
+\end{enumerate}
+
+\noindent We are also deliberately honest about scope: the individual building
+blocks come from prior work. The contribution is \emph{assembling them
+correctly}, adding a time-aware causal-graph structure, and packaging it as a
+reproducible, tested system, an engineering-and-evaluation contribution well
+suited to an applied-methods venue.
+
+%=============================================================================
+\section{The Problem}
+Clinical decisions are what-if questions: not ``how did patients who took the
+drug do on average?'' but ``what would happen to \emph{this} patient if we gave,
+or withheld, the drug?'' A digital twin is meant to answer exactly that.
+
+The standard way to build synthetic health data, however, trains a model to
+reproduce the distribution of real trajectories and then scores it on how
+realistic the samples look. That is necessary but not enough. In observational
+data, treatment is assigned in response to how sick a patient is, so treatment
+and outcome are confounded. A model that perfectly matches the data faithfully
+reproduces that confounded association and therefore answers ``what if we
+treated differently?'' incorrectly. \textbf{Matching the data and reasoning
+about causes are different goals, and only the second one supports what-if
+questions.}
+
+There is a second, quieter problem: correctness. A causal pipeline can look
+like it works and report believable numbers while actually computing the wrong
+thing. Our design attacks both problems at once.
+
+%=============================================================================
+\section{How CausalTwin Works (in plain terms)}
+The system runs in four stages. No equations are needed to understand it.
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=3pt]
+  \item \textbf{Learn the wiring diagram.} From patient histories, it works out
+        which variables cause which, both \emph{within} a time step and
+        \emph{across} time steps. It uses the natural clinical ordering,
+        patient characteristics come before the treatment decision, which comes
+        before the recorded outcome, so the diagram can never contain impossible
+        loops.
+  \item \textbf{Build a simulator that respects the wiring.} It then trains a
+        generative model in which each variable is computed \emph{only} from its
+        true causes. This is the key trick: because a non-cause is never even
+        fed in, ``intervening'' on a treatment (forcing it on or off) cleanly
+        changes only what that treatment actually affects, and cuts the tangled
+        back-channels that fool ordinary methods.
+  \item \textbf{Roll out what-if trajectories, with uncertainty.} To answer a
+        what-if, it runs the simulator forward under the chosen treatment plan.
+        It reports not just an answer but \emph{two kinds of uncertainty}:
+        irreducible randomness in the world, and the model's own doubt (which
+        grows where data are thin, flagging guesses).
+  \item \textbf{Optionally correct for hidden factors.} If there is reason to
+        suspect an unmeasured confounder, an optional stage tries to reconstruct
+        a stand-in for it from the treatment history (carefully, so it can never
+        secretly peek at the outcome).
+\end{enumerate}
+
+%=============================================================================
+\section{What We Tested On}
+Grading what-if accuracy is only possible if we know the true what-if answer,
+that is, both the treated \emph{and} the untreated outcome for the \emph{same}
+patient. Real data can never contain both (a patient is treated or not, never
+both), so measuring causal accuracy requires simulators or semi-synthetic
+benchmarks with known ground truth. This is standard practice in the field. We
+use three, each established and citable.
+
+\begin{itemize}[leftmargin=1.2em,itemsep=2pt]
+  \item \textbf{A configurable simulator} we can dial: it lets us turn
+        confounding up or down and hide or reveal the confounder, so we can
+        \emph{measure} how the method behaves as conditions get harder.
+  \item \textbf{A tumour-growth benchmark} from the oncology literature
+        (\citealp{geng2017prediction}; used by leading causal
+        methods~\citep{bica2020crn,melnychuk2022causal}). Chemotherapy shrinks a
+        tumour through a known process, so the true effect is available exactly.
+        This is our main longitudinal (over-time) benchmark.
+  \item \textbf{IHDP}, the standard real-covariate benchmark
+        (\citealp{hill2011bayesian}; standard splits
+        from~\citealp{shalit2017estimating}): 747 units with 25 \emph{real}
+        infant/mother characteristics and simulated outcomes with a known
+        effect. This checks the method on genuine real-world variables.
+\end{itemize}
+
+\begin{plainbox}{Glossary: what the numbers mean (keep handy)}
+\small
+\begin{itemize}[leftmargin=1.1em,itemsep=1pt,topsep=1pt]
+  \item \textbf{ATE error} ($\varepsilon_{\text{ATE}}$): how far off we are on
+        the treatment's \emph{average} effect across everyone. \emph{Lower is
+        better; 0 is perfect.}
+  \item \textbf{PEHE} ($\sqrt{\text{PEHE}}$): how far off we are on
+        \emph{each individual patient's} effect, on average. Harder than ATE.
+        \emph{Lower is better.}
+  \item \textbf{``$\pm 0.05$''}: run-to-run wobble across repeated runs.
+        \emph{Smaller means more stable/reliable.}
+  \item \textbf{$r$ and $R^2$}: how well our estimates line up with the truth.
+        \emph{Higher is better} (1.0 = perfect).
+  \item \textbf{MMD / Wasserstein}: how different the synthetic data looks from
+        real data. \emph{Near 0 = looks real.}
+  \item \textbf{Membership-inference AUC}: could an attacker tell a real patient
+        from a synthetic one? \emph{0.5 = pure guessing = private} (good).
+  \item \textbf{Coverage / CRPS}: are the model's confidence bands honest?
+        \emph{95\% coverage = when it says ``95\% sure,'' it is right 95\% of the
+        time.}
+\end{itemize}
+\end{plainbox}
+
+%=============================================================================
+\section{Results}
+Every result below is measured on patients the model \emph{never saw during
+training} (held-out), the honest way to report performance.
+
+\subsection{It recovers treatment effects far better than standard methods}
+On the tumour-growth benchmark (true average effect $\approx -0.54$), we compare
+CausalTwin to two standard correlation-based baselines.
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+Method & Avg-effect error & Per-patient error \\
+       & ($\varepsilon_{\text{ATE}}$)$\downarrow$ & ($\sqrt{\text{PEHE}}$)$\downarrow$ \\
+\midrule
+\textbf{CausalTwin}        & \textbf{0.06} & \textbf{0.42} \\
+Linear ``S-learner''       & 0.49 & 0.79 \\
+Naive difference-in-means  & 4.22 & n/a \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent\textbf{What this means:} CausalTwin's average-effect error is about
+\textbf{9$\times$ smaller} than the honest linear baseline and roughly
+\textbf{70$\times$ smaller} than the naive approach that ignores confounding
+entirely. Its per-patient error is about \textbf{half} the linear baseline's.
+(The naive method is so far off on the average effect that its per-patient error
+is not meaningful to report.)
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{fig_methods.pdf}
+\caption{Treatment-effect error on the tumour-growth benchmark (lower is
+better). CausalTwin (green) is well below both correlation-based baselines on
+both the average-effect error (left) and the per-patient error (right).}
+\label{fig:methods}
+\end{figure*}
+
+\subsection{It fails \emph{honestly} when its assumptions break}
+A trustworthy method should stay accurate when it can, and \emph{warn} when it
+cannot. We hide the confounder and crank up how strongly it distorts treatment.
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+Confounding strength & Confounder \emph{seen} & Confounder \emph{hidden} \\
+\midrule
+weak    & 0.28 & 0.23 \\
+medium  & 0.22 & 0.24 \\
+strong  & \textbf{0.06} & \textbf{0.22} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent\textbf{What this means:} when the confounder is visible, the error
+stays low no matter how strong the confounding (the model simply adjusts for
+it). When the confounder is \emph{hidden} and the confounding is strong, the
+error jumps about \textbf{4$\times$}. That jump is exactly the point: the method
+becomes measurably, visibly wrong rather than quietly confident, so a user can
+tell when to distrust it (Figure~\ref{fig:sensitivity}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.92\columnwidth]{fig_sensitivity.pdf}
+\caption{Honest failure. Under strong confounding, error stays low when the
+confounder is visible (green) but rises sharply when it is hidden (orange). The
+method degrades legibly instead of failing silently.}
+\label{fig:sensitivity}
+\end{figure}
+
+\subsection{It works on \emph{real} patient characteristics (IHDP)}
+On IHDP, whose covariates are genuine, we train on each standard split and test
+on held-out units. Because a few of the 50 replications are extreme, we report
+the typical (median) value, which is the standard robust summary for this
+benchmark.
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+Method (held-out) & Per-patient error & Avg-effect error \\
+                  & ($\sqrt{\text{PEHE}}$)$\downarrow$ & ($\varepsilon_{\text{ATE}}$)$\downarrow$ \\
+\midrule
+\textbf{CausalTwin}  & \textbf{1.33} & \textbf{0.19} \\
+Linear S-learner     & 2.56 & 0.37 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent\textbf{What this means:} on real covariates, CausalTwin roughly
+\textbf{halves} the standard baseline's error on both measures. Its held-out
+error (1.33) essentially matches its training error (1.32), meaning it is
+\emph{not} just memorising, it genuinely generalises to new patients. (Note:
+IHDP is single-time-point, so it validates the effect-estimation core but not
+the over-time machinery, which the tumour-growth benchmark covers.)
+
+\subsection{The estimates are well-behaved}
+Looking closely at 5{,}400 held-out estimates: the typical error is small (a
+median of about 0.07 against a true effect of $-0.54$), most estimates are
+accurate with only a minority far off, and the estimates line up well with the
+truth ($r = 0.71$). The improvement over the baseline is statistically
+unambiguous ($p < 0.001$). Error also stays flat across the 12-step horizon
+rather than snowballing, so the simulator does not compound its own mistakes.
+Separately, the synthetic data looks realistic and is private (an attacker
+cannot distinguish real from synthetic records, AUC $\approx 0.5$), and the
+uncertainty bands are honest (95\% coverage).
+
+%=============================================================================
+\section{One Example Use: Fairness}
+Because CausalTwin produces real what-ifs, it can answer a question a
+correlation-based audit cannot: \emph{does a treatment causally help one
+protected group less than another?} We build a case where, by construction,
+group 1 truly benefits less (true gap $= +0.175$).
+
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+Method & Disparity (grp1 $-$ grp0) \\
+\midrule
+Truth                                  & $+0.175$ \\
+Naive within-group check               & $-1.079$ \textbf{(wrong direction!)} \\
+CausalTwin, default                     & $-0.008$ (misses it) \\
+CausalTwin, with domain hint            & $+0.347$ \textbf{(right direction)} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent\textbf{Honest reading (do not overclaim):} the naive check points at
+the \emph{wrong} group as disadvantaged. CausalTwin, once told to look for a
+group effect, gets the \emph{direction right} (correctly identifies the
+disadvantaged group) but overshoots the size by about 2$\times$. So this is a
+solid \emph{detection} result today, not yet a precise measurement, honest, and
+enough to show what the framework uniquely enables.
+
+%=============================================================================
+\section{Limitations (state these plainly)}
+\begin{itemize}[leftmargin=1.2em,itemsep=1pt]
+  \item The novelty is correct \emph{integration and evaluation}, not a brand-new
+        algorithm; each building block comes from prior work.
+  \item No test uses fully real outcomes, because grading what-if accuracy needs
+        the true what-if answer, which real data cannot give. IHDP gives real
+        \emph{covariates} but still simulated outcomes.
+  \item We compare against correlation baselines, not yet against the recent
+        neural methods that are our closest peers. Adding those head-to-head
+        comparisons is the top next step.
+  \item The fairness result detects the disparity's direction but overshoots its
+        size.
+\end{itemize}
+
+%=============================================================================
+\section{Conclusion and Next Steps}
+CausalTwin reframes ``synthetic patient'' generation from copying data to
+reasoning about cause and effect, and delivers a verifiable, tested system for
+it: a time-aware causal graph that genuinely constrains the simulator,
+interventions done correctly by construction, honest uncertainty, and a broad
+self-grading suite. It beats correlation-based baselines by a wide margin and,
+importantly, fails honestly rather than silently. The main next steps are
+head-to-head comparisons with recent neural methods, more external benchmarks,
+and sharpening the fairness result from detection to precise measurement.
+
+%=============================================================================
+\small
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

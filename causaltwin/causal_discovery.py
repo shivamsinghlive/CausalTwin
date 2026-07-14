@@ -1,256 +1,199 @@
 """
-Stage 1: Causal Discovery
-Learn causal structure from observational data
+Stage 1: Dynamic (temporal) causal discovery.
+
+The original discoverer (a) flattened the time axis, destroying all temporal
+structure; (b) used ``chi2.cdf(z_stat**2, df=1)`` as the Fisher-Z tail (wrong
+distribution); and (c) scored GES with ``sum(log std(residuals))`` — not a
+Gaussian likelihood, wrong sign, and with no intercept.
+
+This rewrite learns a *dynamic* DAG over a single time slice plus its lag:
+
+    intra_adj[p, c] : node p at time t is a parent of node c at time t
+    inter_adj[p, c] : node p at time t-1 is a parent of node c at time t
+
+Key correctness properties:
+* **Temporal prior** — inter (lagged) edges only point forward in time, so they
+  can never create a cycle.
+* **Role tiers** — when a :class:`VariableSchema` is supplied, contemporaneous
+  (intra) edges are only allowed to respect the causal tier order
+  ``x (covariates) -> a (treatments) -> y (outcomes)``. This keeps the
+  within-slice graph acyclic *by construction* and matches domain knowledge
+  (covariates and treatment precede the outcome within a visit).
+* Because every node's score depends only on its own parents and the allowed
+  intra-parents are strictly tier-increasing, parent selection decomposes
+  per node and is solved exactly by greedy forward selection on a **correct
+  Gaussian BIC** (with intercept).
+
+A constraint-based variant with a *correct* partial-correlation Fisher-Z test is
+also provided for completeness (:meth:`fisher_z_pvalue`).
 """
 
-import torch
-import numpy as np
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Tuple
+
 import networkx as nx
-from typing import Optional
-from scipy.stats import chi2
+import numpy as np
+import torch
+from scipy.stats import norm
+
+from .schema import VariableSchema
+
+# tier order for contemporaneous edges
+_TIER = {"x": 0, "a": 1, "y": 2, "u": -1}
 
 
-class CausalDiscoverer:
+def fisher_z_pvalue(data: np.ndarray, i: int, j: int, cond: List[int]) -> float:
+    """Two-sided p-value for partial correlation X_i ⟂ X_j | cond (Fisher-Z).
+
+    Correct version: z ~ Normal, p = 2*(1 - Phi(|z|)). (The original squared z and
+    used a chi2 CDF, which is not the Fisher-Z null.)
     """
-    Discover causal structure using constraint-based or score-based methods
-    """
+    cols = [i, j] + list(cond)
+    sub = data[:, cols]
+    cov = np.cov(sub, rowvar=False)
+    prec = np.linalg.pinv(cov)
+    denom = np.sqrt(prec[0, 0] * prec[1, 1])
+    r = -prec[0, 1] / denom if denom > 0 else 0.0
+    r = np.clip(r, -0.999999, 0.999999)
+    n = data.shape[0]
+    z = 0.5 * np.log((1 + r) / (1 - r)) * np.sqrt(max(n - len(cond) - 3, 1))
+    return 2 * (1 - norm.cdf(abs(z)))
 
-    def __init__(self, method: str = 'pc', significance_level: float = 0.05):
+
+class DynamicCausalDiscoverer:
+    """Score-based dynamic DAG learner with a correct Gaussian BIC."""
+
+    def __init__(self, max_lag: int = 1, allow_intra_within_tier: bool = False):
+        self.max_lag = max_lag  # currently supports lag-1 inter edges
+        self.allow_intra_within_tier = allow_intra_within_tier
+        self.intra_adj: Optional[np.ndarray] = None
+        self.inter_adj: Optional[np.ndarray] = None
+
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _gauss_bic_gain(y: np.ndarray, X_parents: np.ndarray) -> float:
+        """Gaussian-BIC score of regressing y on X_parents (intercept included).
+
+        BIC = loglik - 0.5 * k * log(n), where for a Gaussian linear model
+        loglik = -n/2 * (log(2*pi) + log(RSS/n) + 1) and k = #params (incl. intercept
+        and noise variance).
         """
+        n = len(y)
+        if X_parents.shape[1] == 0:
+            rss = float(np.sum((y - y.mean()) ** 2))
+            k = 1  # intercept + variance ~ constant; keep comparable baseline
+        else:
+            design = np.column_stack([np.ones(n), X_parents])
+            beta, *_ = np.linalg.lstsq(design, y, rcond=None)
+            resid = y - design @ beta
+            rss = float(np.sum(resid**2))
+            k = design.shape[1] + 1  # coefficients + noise variance
+        rss = max(rss, 1e-12)
+        loglik = -0.5 * n * (np.log(2 * np.pi) + np.log(rss / n) + 1)
+        return loglik - 0.5 * k * np.log(n)
+
+    # ------------------------------------------------------------------
+    def fit(
+        self,
+        data: torch.Tensor,
+        schema: Optional[VariableSchema] = None,
+        known_edges: Optional[List[Tuple[int, int]]] = None,
+        verbose: bool = True,
+    ) -> Dict:
+        """Learn intra/inter adjacency.
+
         Args:
-            method: 'pc' (constraint-based) or 'ges' (score-based)
-            significance_level: α for conditional independence tests
-        """
-        self.method = method
-        self.significance_level = significance_level
-        self.dag = None
+            data: (n_samples, n_timesteps, n_features).
+            schema: defines roles; enables tier-ordered intra edges and excludes
+                latent 'u' columns from discovery.
+            known_edges: list of (parent, child) contemporaneous edges to force in.
 
-    def fit(self, data: torch.Tensor, known_edges: Optional[list] = None) -> nx.DiGraph:
+        Returns dict with 'intra_adj', 'inter_adj', and a per-slice 'dag'.
         """
-        Learn causal DAG from observational data
-
-        Args:
-            data: (n_samples, n_timesteps, n_features)
-            known_edges: List of (parent, child) tuples representing known causal relationships
-
-        Returns:
-            nx.DiGraph: Directed acyclic graph
-        """
-        # Convert to numpy
         if isinstance(data, torch.Tensor):
             data = data.cpu().numpy()
+        n, T, nf = data.shape
 
-        # Reshape to (n_samples, n_features) by flattening time
-        n_samples, n_timesteps, n_features = data.shape
-        data_flat = data.reshape(n_samples * n_timesteps, n_features)
-
-        print(f"Discovering causal structure from {data_flat.shape[0]} samples...")
-
-        if self.method == 'pc':
-            self.dag = self._pc_algorithm(data_flat)
-        elif self.method == 'ges':
-            self.dag = self._ges_algorithm(data_flat)
+        # nodes available to discovery (exclude latent u)
+        if schema is not None:
+            nodes = schema.observed_idx
+            tier = {g: _TIER[schema.roles[g]] for g in nodes}
         else:
-            raise ValueError(f"Unknown method: {self.method}")
+            nodes = list(range(nf))
+            tier = {g: 0 for g in nodes}
 
-        # Add known edges from domain knowledge
-        if known_edges:
-            print(f"  Adding domain knowledge: {len(known_edges)} known edges")
-            for parent, child in known_edges:
-                self.dag.add_edge(parent, child)
-                print(f"    ✓ Added edge {parent} → {child}")
+        prev = data[:, :-1].reshape(-1, nf)  # (n*(T-1), nf)  slice t-1
+        cur = data[:, 1:].reshape(-1, nf)  # (n*(T-1), nf)  slice t
 
-        return self.dag
+        intra = np.zeros((nf, nf), dtype=int)
+        inter = np.zeros((nf, nf), dtype=int)
 
-    def _pc_algorithm(self, data: np.ndarray) -> nx.DiGraph:
-        """
-        PC Algorithm: Constraint-based causal discovery
+        forced = set(known_edges or [])
 
-        1. Build complete undirected graph
-        2. Iteratively remove edges where conditioning sets create independence
-        3. Perform v-structure detection
-        """
-        n_vars = data.shape[1]
+        for c in nodes:
+            y = cur[:, c]
+            # candidate parents: (kind, global_index)
+            cand = []
+            for p in nodes:  # intra: tier-respecting, acyclic by construction
+                if p == c:
+                    continue
+                ok_tier = tier[p] < tier[c] or (
+                    self.allow_intra_within_tier and tier[p] == tier[c] and p < c
+                )
+                if ok_tier:
+                    cand.append(("intra", p))
+            for p in nodes:  # inter (lag-1): always allowed (forward in time)
+                cand.append(("inter", p))
 
-        # Start with complete undirected graph
-        edges = [(i, j) for i in range(n_vars) for j in range(i+1, n_vars)]
-        skeleton = {i: set(range(n_vars)) - {i} for i in range(n_vars)}
-        sep_sets = {(i, j): set() for i in range(n_vars) for j in range(n_vars)}
+            chosen: List[Tuple[str, int]] = []
+            # force known contemporaneous edges
+            for (pp, cc) in forced:
+                if cc == c and ("intra", pp) in cand:
+                    chosen.append(("intra", pp))
 
-        # Phase 1: Remove edges
-        print("  Phase 1: Learning skeleton...")
-        for depth in range(n_vars - 1):
-            for i in range(n_vars):
-                neighbors = list(skeleton[i])
-                for j in neighbors:
-                    # Try all conditioning sets of size `depth`
-                    potential_separators = skeleton[i] - {j}
+            def design_from(sel):
+                cols = []
+                for kind, p in sel:
+                    cols.append(cur[:, p] if kind == "intra" else prev[:, p])
+                return np.column_stack(cols) if cols else np.zeros((len(y), 0))
 
-                    if len(potential_separators) < depth:
+            best_score = self._gauss_bic_gain(y, design_from(chosen))
+            improved = True
+            while improved:
+                improved = False
+                best_add = None
+                for cand_edge in cand:
+                    if cand_edge in chosen:
                         continue
+                    trial = chosen + [cand_edge]
+                    s = self._gauss_bic_gain(y, design_from(trial))
+                    if s > best_score + 1e-6:
+                        best_score, best_add = s, cand_edge
+                        improved = True
+                if best_add is not None:
+                    chosen.append(best_add)
+            for kind, p in chosen:
+                if kind == "intra":
+                    intra[p, c] = 1
+                else:
+                    inter[p, c] = 1
 
-                    for sep_set in self._combinations(potential_separators, depth):
-                        if self._conditional_independence_test(data, i, j, sep_set):
-                            # Remove edge i-j
-                            skeleton[i].discard(j)
-                            skeleton[j].discard(i)
-                            sep_sets[(i, j)] = sep_set
-                            sep_sets[(j, i)] = sep_set
-                            break
-
-        # Phase 2: Orient edges (v-structures)
-        print("  Phase 2: Orienting edges...")
-        dag = nx.DiGraph()
-        dag.add_nodes_from(range(n_vars))
-
-        # Add undirected edges
-        for i in range(n_vars):
-            for j in skeleton[i]:
-                if i < j:
-                    dag.add_edge(i, j)
-
-        # Orient v-structures
-        for i in range(n_vars):
-            for j in skeleton[i]:
-                for k in skeleton[j]:
-                    if i != k and k not in skeleton[i]:
-                        # i -> j <- k (v-structure)
-                        if dag.has_edge(j, i):
-                            dag.remove_edge(j, i)
-                            dag.add_edge(i, j)
-                        if dag.has_edge(j, k):
-                            dag.remove_edge(j, k)
-                            dag.add_edge(k, j)
-
-        print(f"  ✓ Found {len(dag.edges)} edges")
-        return dag
-
-    def _ges_algorithm(self, data: np.ndarray) -> nx.DiGraph:
-        """
-        Greedy Equivalence Search: Score-based causal discovery
-
-        Greedily search DAG space, adding/removing edges based on BIC score
-        """
-        n_vars = data.shape[1]
-
-        # Start with empty DAG
-        current_dag = nx.DiGraph()
-        current_dag.add_nodes_from(range(n_vars))
-        current_score = self._bic_score(data, current_dag)
-
-        print(f"  Initial BIC score: {current_score:.2f}")
-
-        improved = True
-        iteration = 0
-        while improved:
-            improved = False
-            iteration += 1
-
-            # Forward phase: try adding edges
-            for i in range(n_vars):
-                for j in range(n_vars):
-                    if i != j and not current_dag.has_edge(i, j):
-                        # Try adding i -> j
-                        test_dag = current_dag.copy()
-                        test_dag.add_edge(i, j)
-
-                        if nx.is_directed_acyclic_graph(test_dag):
-                            test_score = self._bic_score(data, test_dag)
-                            if test_score > current_score:
-                                current_dag = test_dag
-                                current_score = test_score
-                                improved = True
-                                print(f"  [Iter {iteration}] Added edge {i}->{j}, "
-                                      f"BIC: {current_score:.2f}")
-
-            # Backward phase: try removing edges
-            for i, j in list(current_dag.edges):
-                test_dag = current_dag.copy()
-                test_dag.remove_edge(i, j)
-                test_score = self._bic_score(data, test_dag)
-                if test_score > current_score:
-                    current_dag = test_dag
-                    current_score = test_score
-                    improved = True
-                    print(f"  [Iter {iteration}] Removed edge {i}->{j}, "
-                          f"BIC: {current_score:.2f}")
-
-        print(f"  ✓ Converged in {iteration} iterations")
-        print(f"  Final BIC: {current_score:.2f}, edges: {len(current_dag.edges)}")
-        return current_dag
-
-    def _conditional_independence_test(
-        self,
-        data: np.ndarray,
-        i: int,
-        j: int,
-        condition_set: set
-    ) -> bool:
-        """
-        Test: X_i ⊥ X_j | condition_set
-
-        Uses partial correlation test (Fisher Z-test)
-        """
-        # Simple implementation: compute partial correlation
-        if len(condition_set) == 0:
-            # Marginal correlation
-            corr = np.corrcoef(data[:, i], data[:, j])[0, 1]
-        else:
-            # Partial correlation (simplified)
-            # Full implementation would use more robust methods
-            condition_cols = list(condition_set)
-            X = data[:, [i, j] + condition_cols]
-
-            # Compute precision matrix
-            inv_cov = np.linalg.pinv(np.cov(X.T))
-            corr = -inv_cov[0, 1] / np.sqrt(inv_cov[0, 0] * inv_cov[1, 1])
-
-        # Fisher Z-test
-        n = data.shape[0]
-        z_stat = 0.5 * np.log((1 + corr) / (1 - corr + 1e-10)) * np.sqrt(n - len(condition_set) - 3)
-        p_value = 2 * (1 - chi2.cdf(z_stat**2, df=1))
-
-        return p_value > self.significance_level
-
-    def _bic_score(self, data: np.ndarray, dag: nx.DiGraph) -> float:
-        """
-        Compute BIC score for a DAG
-
-        BIC = LL - (k/2) * log(n)
-
-        LL: log-likelihood under DAG
-        k: number of parameters
-        n: sample size
-        """
-        n, p = data.shape
-        ll = 0
-        k_total = 0
-
-        for j in range(p):
-            parents = list(dag.predecessors(j))
-            if len(parents) == 0:
-                # No parents: just fit univariate Gaussian
-                ll += np.sum(np.log(np.std(data[:, j]) + 1e-10))
-                k_total += 1
-            else:
-                # Fit linear regression: X_j ~ f(parents)
-                X = data[:, parents]
-                y = data[:, j]
-                beta = np.linalg.lstsq(X, y, rcond=None)[0]
-                residuals = y - X @ beta
-                ll += np.sum(np.log(np.std(residuals) + 1e-10))
-                k_total += len(parents) + 1  # weights + bias
-
-        bic = ll - 0.5 * k_total * np.log(n)
-        return bic
+        self.intra_adj, self.inter_adj = intra, inter
+        dag = self._to_dag(intra, nf)
+        if verbose:
+            print(
+                f"✓ Dynamic discovery: {int(intra.sum())} intra edges, "
+                f"{int(inter.sum())} inter (lag) edges"
+            )
+        return {"intra_adj": intra, "inter_adj": inter, "dag": dag}
 
     @staticmethod
-    def _combinations(items, r):
-        """Generate r-combinations of items"""
-        if r == 0:
-            yield []
-        elif len(items) >= r:
-            items_list = list(items)
-            for i, item in enumerate(items_list):
-                for combo in CausalDiscoverer._combinations(items_list[i+1:], r-1):
-                    yield [item] + combo
+    def _to_dag(intra: np.ndarray, nf: int) -> nx.DiGraph:
+        g = nx.DiGraph()
+        g.add_nodes_from(range(nf))
+        for p in range(nf):
+            for c in range(nf):
+                if intra[p, c]:
+                    g.add_edge(p, c)
+        return g

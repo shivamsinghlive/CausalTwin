@@ -1,0 +1,134 @@
+%=============================================================================
+%  CausalTwin -- TEAM INFO DOC: the datasets & data (plain, no-paper version)
+%  Compile: pdflatex newdata
+%=============================================================================
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{times}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{tcolorbox}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+
+\newtcolorbox{tip}[1]{colback=green!5,colframe=green!45,title=#1,
+  fonttitle=\bfseries,left=5pt,right=5pt,top=3pt,bottom=3pt,boxsep=2pt}
+
+\begin{document}
+
+{\LARGE\textbf{CausalTwin: The Data, Explained}}\\[2pt]
+{\large A quick reference for the team on what datasets we use and why}\\[-4pt]
+\rule{\linewidth}{0.8pt}
+
+This is an internal note so everyone is on the same page about our data. No stats
+background needed.
+
+%-----------------------------------------------------------------------------
+\section*{The short version}
+We use \textbf{three} datasets. The most important one for credibility is
+\textbf{IHDP}, which has \textbf{real patient data}. Here they are:
+
+\begin{center}
+\renewcommand{\arraystretch}{1.4}
+\begin{tabular}{p{3cm}p{4cm}p{6.5cm}}
+\toprule
+\textbf{Dataset} & \textbf{Real or made-up?} & \textbf{What we use it for} \\
+\midrule
+SCM generator & Fully simulated (our own code) & A test lab we can control, turn difficulty up and down. \\
+Tumour-growth & Fully simulated (standard cancer model) & Our main results, effects over time. \\
+\textbf{IHDP} & \textbf{Real patient info + simulated results} & \textbf{Proving it works on real-world data.} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%-----------------------------------------------------------------------------
+\section*{Why we can't just use a normal real dataset (like from a hospital)}
+Our whole job is to answer ``\emph{what if} this patient had gotten a different
+treatment?'' To \emph{check} if our answer is right, we'd need to know both:
+what happened \emph{with} the treatment AND what happened \emph{without} it, for
+the \textbf{same patient}.
+
+But in real life a patient either gets the treatment or doesn't, never both. So a
+real dataset can \textbf{never} tell us the ``correct answer'' to grade against.
+The only way to know the true answer is to use data where the answer is built in,
+i.e.\ simulated or partly-simulated data. That's standard in this field, it's not
+a shortcut.
+
+%-----------------------------------------------------------------------------
+\section*{Focus: the IHDP dataset}
+
+\textbf{What it is.} IHDP comes from a real US study (the ``Infant Health and
+Development Program,'' 1985--1988) of premature, low-birth-weight babies and a
+home-visit care program. It's a well-known, standard dataset that lots of
+published papers use.
+
+\textbf{What's in it:}
+\begin{itemize}[leftmargin=1.4em,itemsep=1pt]
+  \item \textbf{747 patients}, each with \textbf{25 real characteristics} (real
+        infant/mother info).
+  \item A \textbf{treatment} (did they get the care program: yes/no).
+  \item An \textbf{outcome} (a test score).
+  \item Comes in \textbf{100 versions} (replications), each already split into a
+        ``train'' part and a ``test'' part for us.
+  \item It's a \textbf{single snapshot} per patient (no timeline).
+\end{itemize}
+
+\textbf{The one nuance, ``semi-synthetic'':}
+\begin{tip}{What ``real patient data'' means here}
+The patient \textbf{characteristics are 100\% real}. Only the final
+\textbf{outcome is simulated}, on purpose, so we know the ``correct answer'' to
+grade against. That combo (real people + known correct answer) is exactly why
+this dataset is so useful. It's the standard design, not a flaw.
+\end{tip}
+
+\textbf{Where it lives.} The files are in our \texttt{data/} folder
+(\texttt{ihdp\_npci\_...train.npz} and \texttt{...test.npz}), downloaded from the
+standard public source (fredjo.com) that everyone in the field uses.
+
+%-----------------------------------------------------------------------------
+\section*{How we train and test on it (the honest way)}
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt]
+  \item We \textbf{train} the model on the ``train'' patients.
+  \item We \textbf{test} it on the ``test'' patients, \emph{which it has never
+        seen}. This is the honest way to measure, no peeking.
+  \item We repeat this across the 50 versions and report the \textbf{typical
+        (median)} score, because a few versions are extreme and would skew a plain
+        average.
+\end{enumerate}
+
+\begin{tip}{The result that proves it's trustworthy}
+Our model scores basically the \textbf{same on new patients (1.33) as on the ones
+it trained on (1.32)}. If it were just memorizing, the new-patient score would be
+much worse. It isn't, so it genuinely learned, it didn't cheat.
+\end{tip}
+
+%-----------------------------------------------------------------------------
+\section*{Is it credible / a real benchmark? Yes.}
+\begin{itemize}[leftmargin=1.4em,itemsep=2pt]
+  \item \textbf{It's a recognized, standard benchmark}, used by many published
+        papers, so our numbers can be compared to theirs directly.
+  \item \textbf{It uses real patient characteristics}, not made-up ones.
+  \item \textbf{We beat the standard comparison method} on it: our error is
+        \textbf{about half} of the basic baseline's (on new, unseen patients).
+\end{itemize}
+
+%-----------------------------------------------------------------------------
+\section*{Two things to be honest about}
+\begin{itemize}[leftmargin=1.4em,itemsep=2pt]
+  \item The \textbf{outcomes are simulated} (only the patient info is real), so it
+        proves accuracy, not how messy real hospital records behave.
+  \item It's a \textbf{single snapshot}, so it tests our core effect estimation,
+        not the ``over time'' part (that's what the tumour-growth dataset covers).
+\end{itemize}
+
+\rule{\linewidth}{0.4pt}
+{\small Questions? Ping Rohini. This doc matches what's actually in the code and
+the \texttt{data/} folder.}
+
+\end{document}
