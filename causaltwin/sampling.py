@@ -1,237 +1,188 @@
 """
-Stage 4: Interventional Trajectory Sampling
-Generate counterfactual patient trajectories under treatment policies
+Stage 4: Interventional trajectory sampling and g-computation.
+
+Replaces the original sampler, which (a) re-encoded a latent from a zero-padded
+input at test time (train/test mismatch) and (b) reported an EMA of the aleatoric
+variance as "epistemic" uncertainty. Here:
+
+* Counterfactuals come from Monte-Carlo **g-computation** (Robins 1986; G-Net,
+  Li et al. 2021): roll the fitted ``ModularSCM`` forward, sampling time-varying
+  covariates from their conditionals and setting the treatment by ``do()`` at each
+  step.
+* ``interventional_effect`` computes the *one-step* CATE
+  ``E[Y_t | do(A_t=1), X_t] - E[Y_t | do(A_t=0), X_t]`` directly from the outcome
+  structural equation — the quantity the synthetic generator exposes as ``true_ite``.
+* Uncertainty is decomposed: **aleatoric** from the per-node ``sigma`` heads,
+  **epistemic** from a deep ensemble of SCMs (variance of their means). MC-dropout
+  is supported as a lighter alternative.
 """
 
-import torch
+from __future__ import annotations
+
+from typing import Callable, Dict, List, Optional, Sequence, Union
+
 import numpy as np
-from typing import Callable, Tuple, Optional
-import networkx as nx
+import torch
+
+from .scm import ModularSCM
 
 
 class TrajectorySampler:
-    """
-    Sample complete patient trajectories under counterfactual treatment policies
-    """
+    """Generate counterfactual trajectories and treatment effects from an SCM."""
 
-    def __init__(
+    def __init__(self, scm: Union[ModularSCM, Sequence[ModularSCM]]):
+        # Accept a single SCM or an ensemble (for epistemic uncertainty).
+        self.ensemble: List[ModularSCM] = (
+            list(scm) if isinstance(scm, (list, tuple)) else [scm]
+        )
+        self.scm = self.ensemble[0]
+        self.schema = self.scm.schema
+
+    # ------------------------------------------------------------------
+    def _do_dict(self, treat_value, device) -> Dict[int, torch.Tensor]:
+        """Map a treatment assignment to a {obs_pos: value} do-dict over treatments."""
+        do = {}
+        tv = np.atleast_1d(treat_value).astype(float)
+        if tv.size == 1:
+            tv = np.repeat(tv, len(self.scm.input_pos))
+        for k, o in enumerate(self.scm.input_pos):
+            do[o] = torch.full((1,), float(tv[k]), device=device)
+        return do
+
+    # ------------------------------------------------------------------
+    def interventional_effect(
         self,
-        scm,  # StructuralCausalModel
-        encoder,  # ConfoundingEncoder
-        dag: nx.DiGraph = None
-    ):
+        data: torch.Tensor,
+        treat: float = 1.0,
+        ctrl: float = 0.0,
+        device: str = "cpu",
+    ) -> np.ndarray:
+        """One-step CATE per (patient, timestep) under do(A=treat) vs do(A=ctrl).
+
+        Uses the realized covariates X_t (teacher-forced) and intervenes on the
+        treatment, so this estimates the outcome structural equation's response to
+        A — i.e. tau(X_t). Returns array of shape (n_samples, n_timesteps).
         """
-        Args:
-            scm: Trained StructuralCausalModel
-            encoder: Trained ConfoundingEncoder for Z inference
-            dag: Causal DAG (optional, for structural guidance)
-        """
-        self.scm = scm
-        self.encoder = encoder
-        self.dag = dag
-
-    def sample(
-        self,
-        x_0: torch.Tensor,
-        policy: Callable,
-        horizon: int = 12,
-        n_samples: int = 100,
-        device: str = 'cpu'
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Sample counterfactual trajectories under policy
-
-        Args:
-            x_0: Initial patient state (dim_x,)
-            policy: π(x_t, z_t, history) → a_t (action at time t)
-            horizon: Number of timesteps to simulate
-            n_samples: Number of parallel trajectory samples
-            device: 'cpu' or 'cuda'
-
-        Returns:
-            (trajectories, uncertainties)
-            trajectories: (n_samples, horizon, dim_x + dim_y)
-            uncertainties: (n_samples, horizon, dim_x + dim_y)
-        """
-        self.scm = self.scm.to(device)
-        self.encoder = self.encoder.to(device)
-
-        # Ensure x_0 is batch
-        if x_0.dim() == 1:
-            x_0 = x_0.unsqueeze(0)
-
-        # Extract just the X features (first dim_x dimensions)
-        # Assuming x_0 contains [X features | A | Y | ...]
-        x_0_x_only = x_0[:, :self.scm.dim_x].clone()
-
-        # Expand to multiple samples
-        x_0_x = x_0_x_only.repeat(n_samples, 1).to(device)
-        x_0 = x_0.repeat(n_samples, 1).to(device)
-
-        # Infer initial latent state
-        # For simplicity: encode using first timestep
-        self.encoder.eval()
+        scm = self.scm.to(device)
+        scm.eval()
+        obs = data[..., self.schema.observed_idx].to(device)  # (n, T, n_obs)
+        n, T, n_obs = obs.shape
+        flat = obs.reshape(-1, n_obs)
+        # outcome obs-positions
+        y_pos = [scm.g2o[g] for g in self.schema.y_idx]
+        B = flat.shape[0]
+        do_t = {o: torch.full((B,), treat, device=device) for o in scm.input_pos}
+        do_c = {o: torch.full((B,), ctrl, device=device) for o in scm.input_pos}
         with torch.no_grad():
-            # Pad x_0 if needed to match encoder's expected input size
-            if x_0.shape[-1] < self.encoder.input_dim:
-                # Pad with zeros to match training dimensionality
-                padding = torch.zeros(n_samples, self.encoder.input_dim - x_0.shape[-1]).to(device)
-                x_0_padded = torch.cat([x_0, padding], dim=-1)
+            _, mu_t, _ = scm.step(flat, flat, teacher_cur=flat, do=do_t)
+            _, mu_c, _ = scm.step(flat, flat, teacher_cur=flat, do=do_c)
+        # single-outcome assumed for CATE scalar; sum if multi-outcome
+        eff = sum((mu_t[p] - mu_c[p]) for p in y_pos)  # (B,1)
+        return eff.reshape(n, T).cpu().numpy()
+
+    # ------------------------------------------------------------------
+    def rollout(
+        self,
+        init_obs: torch.Tensor,
+        horizon: int,
+        regime: Union[float, Sequence[float], Callable],
+        n_mc: int = 100,
+        device: str = "cpu",
+        use_dropout: bool = False,
+    ) -> Dict:
+        """Monte-Carlo g-computation rollout under a treatment regime.
+
+        Args:
+            init_obs: (n_obs,) or (B, n_obs) initial observed state at t0 (the slice
+                from which we project; treatment columns are overwritten by regime).
+            horizon: number of steps to simulate.
+            regime: constant treatment value, per-step sequence, or callable
+                ``f(t, cur_state) -> treatment value``.
+            n_mc: Monte-Carlo trajectories per ensemble member.
+            use_dropout: enable MC-dropout (keeps dropout active at sample time) for
+                epistemic uncertainty from a single model.
+
+        Returns dict with mean_outcome (horizon,), trajectories
+        (n_total, horizon, n_obs), aleatoric/epistemic outcome variance per step,
+        and 5th/95th percentile outcome bands.
+        """
+        if init_obs.dim() == 1:
+            init_obs = init_obs.unsqueeze(0)
+        init_obs = init_obs.to(device)
+        y_pos = [self.scm.g2o[g] for g in self.schema.y_idx]
+
+        def regime_value(t, state):
+            if callable(regime):
+                return regime(t, state)
+            if np.isscalar(regime):
+                return float(regime)
+            return float(regime[t])
+
+        all_traj = []  # per ensemble member: (n_mc, horizon, n_obs)
+        member_means = []  # per member mean outcome trajectory (horizon,)
+        member_aleatoric = []  # per member aleatoric var (horizon,)
+
+        for scm in self.ensemble:
+            scm = scm.to(device)
+            if use_dropout:
+                scm.train()  # keep dropout stochastic
             else:
-                x_0_padded = x_0
+                scm.eval()
+            # one trajectory per (initial state, MC draw); supports batched inits
+            prev = init_obs.repeat_interleave(n_mc, dim=0)
+            bsz = prev.shape[0]
+            traj = torch.zeros(bsz, horizon, scm.n_obs, device=device)
+            ale = torch.zeros(horizon, device=device)
+            with torch.no_grad():
+                for t in range(horizon):
+                    tv = regime_value(t, prev)
+                    inputs = prev.clone()
+                    do = {o: torch.full((bsz,), float(tv), device=device) for o in scm.input_pos}
+                    cur, mu_d, logsig_d = scm.step(prev, inputs, do=do, sample=True)
+                    traj[:, t] = cur
+                    # aleatoric outcome variance = mean over MC of sigma^2
+                    var_y = sum(torch.exp(2 * logsig_d[p]).mean() for p in y_pos if p in logsig_d)
+                    ale[t] = var_y
+                    prev = cur
+            all_traj.append(traj)
+            y_traj = traj[:, :, y_pos].sum(dim=-1)  # (n_mc, horizon)
+            member_means.append(y_traj.mean(dim=0))
+            member_aleatoric.append(ale)
 
-            z_dist = self.encoder.encode(x_0_padded)
-            z_0 = z_dist.sample()
+        stacked_means = torch.stack(member_means)  # (M, horizon)
+        mean_outcome = stacked_means.mean(dim=0)
+        # epistemic = variance across ensemble member means; 0 if single model & no dropout
+        epistemic = stacked_means.var(dim=0, unbiased=False) if len(self.ensemble) > 1 else torch.zeros(horizon, device=device)
+        aleatoric = torch.stack(member_aleatoric).mean(dim=0)
 
-        self.scm.eval()
+        traj_all = torch.cat(all_traj, dim=0)  # (M*n_mc, horizon, n_obs)
+        y_all = traj_all[:, :, y_pos].sum(dim=-1)
+        return {
+            "mean_outcome": mean_outcome.cpu().numpy(),
+            "trajectories": traj_all.cpu().numpy(),
+            "outcome_samples": y_all.cpu().numpy(),
+            "aleatoric_var": aleatoric.cpu().numpy(),
+            "epistemic_var": epistemic.cpu().numpy(),
+            "total_var": (aleatoric + epistemic).cpu().numpy(),
+            "p5": torch.quantile(y_all, 0.05, dim=0).cpu().numpy(),
+            "p95": torch.quantile(y_all, 0.95, dim=0).cpu().numpy(),
+        }
 
-        # Storage for trajectories
-        trajectories_x = []
-        trajectories_y = []
-        uncertainties_x = []
-        uncertainties_y = []
-
-        # Tracking
-        x_t = x_0_x  # Use only X features
-        z_t = z_0
-        history_x = [x_t.clone()]
-        history_y = []
-
-        epistemic_var_x = 0.01 * torch.ones_like(x_t)
-        epistemic_var_y = 0.01 * torch.ones(n_samples, 1).to(device)
-
-        # Ancestral sampling
-        with torch.no_grad():
-            for step in range(horizon):
-                # Get action from policy
-                # (simplified: assume policy returns scalar or small tensor)
-                if callable(policy):
-                    # Call policy for each sample
-                    a_t_list = []
-                    for i in range(n_samples):
-                        a_i = policy(x_t[i:i+1], z_t[i:i+1], history=[history_x, history_y])
-                        if isinstance(a_i, (int, float, np.number)):
-                            a_i = torch.tensor([[a_i]], device=device)
-                        elif isinstance(a_i, torch.Tensor) and a_i.dim() == 0:
-                            a_i = a_i.unsqueeze(0).unsqueeze(0)
-                        a_t_list.append(a_i)
-                    a_t = torch.cat(a_t_list, dim=0)
-                else:
-                    # Assume policy is a constant
-                    a_t = torch.full((n_samples, 1), policy, device=device)
-
-                # SCM forward pass
-                x_next, y_next, z_next, x_mu, y_mu, x_sigma, y_sigma = \
-                    self.scm(x_t, a_t, z_t)
-
-                # Update uncertainties
-                aleatoric_var_x = x_sigma**2
-                aleatoric_var_y = y_sigma**2
-
-                epistemic_var_x = 0.9 * epistemic_var_x + 0.1 * aleatoric_var_x
-                epistemic_var_y = 0.9 * epistemic_var_y + 0.1 * aleatoric_var_y
-
-                total_var_x = aleatoric_var_x + epistemic_var_x
-                total_var_y = aleatoric_var_y + epistemic_var_y
-
-                # Store
-                trajectories_x.append(x_next.detach().cpu())
-                trajectories_y.append(y_next.detach().cpu())
-                uncertainties_x.append(total_var_x.detach().cpu())
-                uncertainties_y.append(total_var_y.detach().cpu())
-
-                # Update for next step
-                x_t = x_next
-                z_t = z_next
-                history_x.append(x_t.clone())
-                history_y.append(y_next.clone())
-
-        # Stack trajectories
-        traj_x = torch.stack(trajectories_x, dim=1)  # (n_samples, horizon, dim_x)
-        traj_y = torch.stack(trajectories_y, dim=1)  # (n_samples, horizon, 1)
-        trajectories = torch.cat([traj_x, traj_y], dim=-1)  # (n_samples, horizon, dim_x+1)
-
-        uncert_x = torch.stack(uncertainties_x, dim=1)  # (n_samples, horizon, dim_x)
-        uncert_y = torch.stack(uncertainties_y, dim=1)  # (n_samples, horizon, 1)
-        uncertainties = torch.cat([uncert_x, uncert_y], dim=-1)
-
-        return trajectories, uncertainties
-
-    def estimate_individual_treatment_effect(
+    # ------------------------------------------------------------------
+    def counterfactual_trajectory_effect(
         self,
-        x_0: torch.Tensor,
-        policy_a1: Callable,
-        policy_a0: Callable,
-        horizon: int = 12,
-        n_samples: int = 100,
-        device: str = 'cpu'
-    ) -> Tuple[float, float]:
-        """
-        Estimate Individual Treatment Effect (ITE)
-
-        ITE = E[Y(do(A=1))] - E[Y(do(A=0))]
-
-        Args:
-            x_0: Initial patient state
-            policy_a1: Treatment policy (give treatment)
-            policy_a0: Control policy (don't give treatment)
-            horizon: Prediction horizon
-            n_samples: Number of MC samples
-            device: Device
-
-        Returns:
-            (ite_mean, ite_std)
-        """
-        # Sample under treatment
-        traj_a1, _ = self.sample(x_0, policy_a1, horizon, n_samples, device)
-        y_a1 = traj_a1[:, -1, -1]  # Final outcome (last feature)
-
-        # Sample under control
-        traj_a0, _ = self.sample(x_0, policy_a0, horizon, n_samples, device)
-        y_a0 = traj_a0[:, -1, -1]
-
-        # ITE
-        ite_samples = y_a1 - y_a0
-        ite_mean = ite_samples.mean().item()
-        ite_std = ite_samples.std().item()
-
-        return ite_mean, ite_std
-
-    def estimate_conditional_average_treatment_effect(
-        self,
-        x_0_batch: torch.Tensor,
-        policy_a1: Callable,
-        policy_a0: Callable,
-        horizon: int = 12,
-        n_samples: int = 100,
-        device: str = 'cpu'
-    ) -> Tuple[float, float]:
-        """
-        Estimate Conditional Average Treatment Effect (CATE)
-
-        CATE(x) = E[Y(do(A=1)) | X=x] - E[Y(do(A=0)) | X=x]
-
-        Args:
-            x_0_batch: Batch of initial states (n_patients, dim_x)
-            policy_a1: Treatment policy
-            policy_a0: Control policy
-            horizon: Prediction horizon
-            n_samples: Samples per patient
-            device: Device
-
-        Returns:
-            (cate_mean, cate_std)
-        """
-        cate_samples = []
-
-        for i in range(x_0_batch.shape[0]):
-            x_0_i = x_0_batch[i:i+1]
-            ite_mean, ite_std = self.estimate_individual_treatment_effect(
-                x_0_i, policy_a1, policy_a0, horizon, n_samples, device
-            )
-            cate_samples.append(ite_mean)
-
-        cate_mean = np.mean(cate_samples)
-        cate_std = np.std(cate_samples)
-
-        return cate_mean, cate_std
+        init_obs: torch.Tensor,
+        horizon: int,
+        treat_regime: Union[float, Sequence[float]] = 1.0,
+        ctrl_regime: Union[float, Sequence[float]] = 0.0,
+        n_mc: int = 100,
+        device: str = "cpu",
+    ) -> Dict:
+        """Difference of g-computation rollouts under two regimes (per-horizon ATE)."""
+        a = self.rollout(init_obs, horizon, treat_regime, n_mc, device)
+        b = self.rollout(init_obs, horizon, ctrl_regime, n_mc, device)
+        return {
+            "effect_per_horizon": a["mean_outcome"] - b["mean_outcome"],
+            "treat": a,
+            "ctrl": b,
+        }

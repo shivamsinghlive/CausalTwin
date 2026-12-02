@@ -2,18 +2,18 @@
 CausalTwin: Generative Patient Digital Twins via Interventional Distribution Learning
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
-from .core import CausalTwin
-from .causal_discovery import CausalDiscoverer
-from .confounder_inference import ConfoundingEncoder
-from .scm import StructuralCausalModel
+from .schema import VariableSchema
+from .scm import ModularSCM
+from .causal_discovery import DynamicCausalDiscoverer
 from .sampling import TrajectorySampler
+from .core import CausalTwin
 
 __all__ = [
     "CausalTwin",
-    "CausalDiscoverer",
-    "ConfoundingEncoder",
-    "StructuralCausalModel",
+    "VariableSchema",
+    "ModularSCM",
+    "DynamicCausalDiscoverer",
     "TrajectorySampler",
 ]

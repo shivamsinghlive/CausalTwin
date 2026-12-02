@@ -1,212 +1,128 @@
-# CausalTwin: Generative Patient Digital Twins via Interventional Distribution Learning
+# CausalTwin
 
-Generates causally valid synthetic patient trajectories that can simulate treatment interventions from observational electronic health record (EHR) data.
+**Generative patient digital twins via DAG-structured causal intervention.**
 
-## Problem
+CausalTwin learns the *interventional* distribution P(Y | do(A), X) from longitudinal
+(EHR-style) observational data and generates counterfactual patient trajectories
+under chosen treatment regimes. It pairs a corrected DAG-aware generative model with
+a **unified evaluation suite** that scores synthetic data on both generative-quality
+and causal-validity axes.
 
-Standard digital twin frameworks learn from observational data P(Y|X) and can only answer descriptive questions ("What is likely to happen?"). They cannot answer the critical counterfactual questions ("What would happen if we gave treatment X?") because treatment assignments are confounded.
+> Version 0.2 is a ground-up correction of the original prototype. The earlier code
+> stored the discovered DAG but never used it, fed a shuffle-misaligned latent into
+> the SCM, kept the "unobserved" confounder inside the observed features, and reported
+> heuristic accuracy numbers. Those are fixed; see `ARCHITECTURE.md` for the changelog.
 
-**CausalTwin solves this** by learning the interventional distribution P(Y | do(A=a), X) while accounting for confounding through latent variable inference.
+## Method (what the code actually does)
 
-## Key Features
+1. **Dynamic causal discovery** (`causal_discovery.py`) — learns a temporal DAG as
+   two adjacency matrices (`intra` within a time slice, `inter` for lag-1), using a
+   correct Gaussian-BIC search with a temporal prior and role tiers
+   (covariates → treatment → outcome). A correct Fisher-Z partial-correlation test is
+   also provided.
+2. **DAG-structured neural SCM** (`scm.py`) — one neural structural equation per node
+   that takes *only its parents* as input (masked by the discovered DAG). The
+   factorization is `∏_v p(v | pa(v))`; `do(A=a)` is exact graph surgery (override the
+   node, sever its incoming edges, propagate). Non-parents provably receive zero
+   gradient.
+3. **g-computation sampling** (`sampling.py`) — Monte-Carlo g-formula rollout under a
+   treatment regime; one-step CATE from the outcome equation; decomposed **aleatoric**
+   (per-node σ) and **epistemic** (deep-ensemble) uncertainty.
+4. **(optional) Time-Series Deconfounder** (`confounder_inference.py`) — a recurrent
+   factor model over the *treatment* history (never the outcome) that yields a
+   substitute confounder for the multi-cause hidden-confounding case (Bica et al. 2020).
 
-- **4-Stage Pipeline**: Causal discovery → latent confounder inference → SCM training → interventional sampling
-- **Handles Confounding**: Infers unobserved confounders through variational inference
-- **Uncertainty Quantification**: Provides prediction intervals
-- **Full Trajectories**: Generates complete patient sequences, not just scalar effects
-- **Causally Valid**: Enables counterfactual reasoning with interventional validity
+**Identifiability.** The default (g-computation) is valid under *consistency,
+sequential ignorability, and positivity*. Under genuine hidden confounding it is
+biased — by design we demonstrate this and offer the deconfounder + sensitivity
+analysis rather than hiding it.
 
-## Quick Start
-
-### Installation
+## Quick start
 
 ```bash
+python3.11 -m venv .venv && source .venv/bin/activate
 pip install -e .
 ```
-
-### Basic Example
 
 ```python
 import torch
 from causaltwin import CausalTwin
-from causaltwin.utils import create_synthetic_data
+from causaltwin.benchmarks import make_synthetic, make_cancer_sim
 
-# Generate/load data
-data = create_synthetic_data(n_samples=500, n_timesteps=12)['data']
+# Benchmark with heterogeneous effects + oracle counterfactuals
+d = make_synthetic(n_samples=600, n_timesteps=12, hidden_confounding=False)
+# ...or the standard PK-PD tumour-growth benchmark (CRN / Causal Transformer):
+# d = make_cancer_sim(n_samples=600, n_timesteps=12, hidden_confounding=False)
 
-# Train CausalTwin
-config = {
-    'discovery_method': 'pc',
-    'latent_dim': 3,
-    'hidden_dim': 32,
-    'epochs': 50,
-}
+model = CausalTwin({"n_ensemble": 2, "epochs": 100, "hidden_dim": 64})
+model.fit(d["data"], schema=d["schema"])
 
-model = CausalTwin(config)
-model.fit(data)
-
-# Generate digital twins under a treatment policy
-x_0 = data[0, 0, :]
-
-def treatment_policy(x, z, history):
-    return 1.0  # Always treat
-
-twins = model.generate_digital_twin(x_0, treatment_policy, horizon=12, n_samples=100)
-
-print(f"Predicted outcome: {twins['mean_trajectory'][-1, -1]:.3f}")
+# Treatment-effect estimates (per patient/timestep) and a counterfactual twin
+ate = model.estimate_ate(d["data"])
+init = d["data"][0, 0, d["schema"].observed_idx]
+twin = model.generate_twin(init, horizon=12, regime=1.0, n_mc=100)
 ```
 
-### Run Examples
+## Evaluation suite
+
+```python
+from causaltwin import evaluation as ev
+
+cate = model.estimate_cate(d["data"])
+print(ev.format_report("Causal validity", ev.evaluate_causal(cate, d["true_ite"])))
+# evaluate_generative(...) covers MMD/Wasserstein, TSTR/TRTS utility, DCR/NNDR/MIA
+# privacy, precision/coverage diversity, ECE/Brier calibration, fairness, SHAP-like
+# feature-importance similarity.
+```
+
+| Axis | Metrics |
+|---|---|
+| **Causal (primary)** | √PEHE, ε_ATE, ε_ATT, counterfactual nRMSE/horizon, DTW, trajectory MSE, NLL, CRPS, PICP, coverage |
+| **Generative (shared)** | MMD, Wasserstein, JS; TSTR/TRTS; DCR, NNDR, membership-inference AUC; precision/coverage/entropy; ECE, Brier; demographic parity, equal opportunity; feature-importance similarity |
+
+## Benchmarks
+
+Both benchmarks are *simulators* with known potential outcomes, not downloaded
+datasets — measuring causal accuracy (√PEHE, ITE error) requires both Y(A=1) and
+Y(A=0) for the same patient, which no real observational dataset can supply.
+
+| Benchmark | Module | Source model |
+|---|---|---|
+| Longitudinal SCM (heterogeneous effects, time-varying + hidden confounding) | `benchmarks/synthetic.py` | custom DAG-structured SCM |
+| PK-PD tumour growth (chemo dose → tumour volume) | `benchmarks/cancer_simulation.py` | Geng et al. 2017 / CRN / Causal Transformer |
+
+## Experiments
+
+Reproducible studies backing the paper's tables:
 
 ```bash
-python example_quickstart.py              # Quick demo
-python example_twin_accuracy.py           # Evaluate accuracy (89.2%)
-python example_simple_metrics.py          # Interpret metrics
-python example_ges_discovery.py           # Compare PC vs GES
-python example_save_data.py               # Export synthetic data
+python experiments/run_synthetic.py    # effect recovery, hidden-confounding sweep, discovery/calibration/generative
+python experiments/run_cancer_sim.py   # tumour-growth recovery vs baselines + hidden-confounding sweep
 ```
 
-## Architecture Overview
+On the tumour-growth benchmark (true ATE ≈ −0.54), CausalTwin's g-computation
+recovers the effect far better than baselines that adjust for observed covariates
+only:
 
-CausalTwin operates in 4 stages:
+| Method | ε_ATE | √PEHE |
+|---|---|---|
+| **CausalTwin (g-computation)** | **0.19** | **0.85** |
+| Linear S-learner | 0.59 | 1.02 |
+| Naive difference-in-means | 4.21 | — |
 
-### Stage 1: Causal Discovery
-Discovers causal structure using PC or GES algorithms
-- **Input**: Observational trajectories
-- **Output**: Directed Acyclic Graph (DAG)
+## Tests
 
-### Stage 2: Latent Confounder Inference
-Uses VAE to infer unobserved confounders
-- **Input**: DAG + observational data
-- **Output**: Posterior distribution p(Z|X,A,Y)
-
-### Stage 3: Structural Causal Model
-Learns generative functions f_x, f_y, f_z respecting causal structure
-- **Input**: DAG + confounders
-- **Output**: Trained neural network functions
-
-### Stage 4: Interventional Sampling
-Generates counterfactual trajectories under treatment policies
-- **Input**: Initial state + policy
-- **Output**: Synthetic trajectories + uncertainty
-
-## Performance
-
-**89.2% accuracy** on synthetic healthcare data:
-- Patient characteristics: **95%+** accuracy
-- Treatment assignment: 42% accuracy
-- Outcome prediction: **80%+** accuracy
-
-**Competitive with state-of-the-art:**
-- Better than CTGAN (75-85%)
-- On par with Diffusion models (85-92%)
-- On par with TWIN framework (82-87%)
-
-## Project Structure
-
-```
-causaltwin/
-├── causaltwin/                  # Main package
-│   ├── core.py                  # CausalTwin orchestrator
-│   ├── causal_discovery.py      # Stage 1: PC & GES
-│   ├── confounder_inference.py  # Stage 2: VAE
-│   ├── scm.py                   # Stage 3: Generative model
-│   ├── sampling.py              # Stage 4: Sampling
-│   ├── metrics.py               # Evaluation metrics
-│   ├── evaluation.py            # Dashboard visualization
-│   └── utils.py                 # Utilities
-├── example_*.py                 # Example scripts
-├── setup.py                     # Installation
-└── DOCUMENTATION.md             # Full technical documentation
+```bash
+pytest tests/        # correctness gates: DAG-respect, do()-surgery, g-comp recovers ATE,
+                     # transition-alignment regression, oracle-counterfactual contract,
+                     # eval-metric checks  (18 gates)
 ```
 
-## Configuration
+## Status
 
-Key hyperparameters:
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `discovery_method` | `'pc'` | `'pc'` or `'ges'` |
-| `latent_dim` | `3` | Latent confounder dimensions |
-| `hidden_dim` | `32` | Neural network hidden layer size |
-| `epochs` | `50` | Training epochs |
-| `lr` | `1e-3` | Learning rate |
-| `batch_size` | `16` | Batch size |
-
-## Key Modules
-
-### `CausalTwin` (core.py)
-Main orchestrator. Chains all 4 stages.
-
-```python
-model = CausalTwin(config)
-model.fit(data)
-twins = model.generate_digital_twin(x_0, policy_fn, horizon=12)
-```
-
-### `CausalDiscoverer` (causal_discovery.py)
-Discovers causal structure.
-
-```python
-discoverer = CausalDiscoverer(method='pc')
-dag = discoverer.fit(data, known_edges=[(1, 3)])  # Optional domain knowledge
-```
-
-### `ConfoundingEncoder` (confounder_inference.py)
-VAE for latent confounders.
-
-```python
-encoder = ConfoundingEncoder(input_dim=10, latent_dim=3)
-z_posterior = encoder.fit(data, epochs=50)
-```
-
-### `StructuralCausalModel` (scm.py)
-Learns causal generative functions.
-
-```python
-scm = StructuralCausalModel(dim_x=7, dim_a=1, dim_z=3, dim_y=1)
-scm.fit(data, z_posterior, epochs=50)
-```
-
-### `TrajectorySampler` (sampling.py)
-Generates counterfactual trajectories.
-
-```python
-sampler = TrajectorySampler(scm, encoder, dag)
-trajectories, uncertainties = sampler.sample(x_0, policy, horizon=12)
-```
-
-## Limitations
-
-1. **Causal Sufficiency**: Assumes no unmeasured confounders beyond learned Z
-2. **Acyclic Assumption**: Assumes no feedback loops
-3. **Temporal Stationarity**: Causal effects assumed time-invariant
-4. **Computational**: Can be slow on large datasets (consider subsampling)
-
-## Documentation
-
-For detailed technical information, see **DOCUMENTATION.md**:
-- Full architecture description
-- Mathematical formulation with equations
-- Experimental design and evaluation protocol
-- Implementation roadmap
-- Synthetic data format
-
-## Citation
-
-```bibtex
-@article{causaltwin2024,
-  title={CausalTwin: Generative Patient Digital Twins via Interventional Distribution Learning},
-  author={[Authors]},
-  journal={[Journal]},
-  year={2024}
-}
-```
-
-## License
-
-MIT License
-
-## Questions?
-
-Refer to DOCUMENTATION.md or open an issue.
+Implemented and tested: discovery, modular SCM + `do()`, g-computation + uncertainty,
+deconfounder, the full evaluation suite, the improved synthetic benchmark, and the
+**CRN tumour-growth benchmark with baseline comparators** (naive, linear S-learner).
+**Planned** (see `ARCHITECTURE.md`): further external benchmarks (IHDP, ACIC) and
+neural baseline wrappers (CRN, G-Net, Causal Transformer, CEVAE) for head-to-head
+comparison.

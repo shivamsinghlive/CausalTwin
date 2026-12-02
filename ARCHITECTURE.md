@@ -2,6 +2,37 @@
 
 Complete system architecture, module structure, and data flow.
 
+## v0.2 Correction Changelog (read first)
+
+v0.1 documented a 4-stage pipeline that the code did not actually implement. v0.2
+corrects the following, each with a regression test in `tests/`:
+
+| Defect (v0.1) | Fix (v0.2) |
+|---|---|
+| Latent Z built from a `shuffle=True` loader, then consumed in sequential order → Z misaligned with (patient, t). | Default path drops the latent and uses **g-computation**; the SCM pairs `(t-1, t)` transitions directly (`test_transition_pairs_aligned_not_shuffled`). |
+| Discovered DAG stored but never used; `causal_consistency_loss` returned 0. | **Modular SCM**: one structural equation per node, masked to its parents; non-parents get zero gradient (`test_scm_respects_dag_non_parents_zero_gradient`). |
+| `do()` only changed the policy's return value; backdoor edges never severed. | **Graph surgery**: override node + sever incoming edges + propagate (`test_do_intervention_severs_and_propagates`). |
+| "Unobserved" confounder U packed into observed features. | Generator tags U as role `u` and withholds it; `hidden_confounding` toggles observed/hidden. |
+| Constant treatment effect → PEHE/CATE degenerate. | **Heterogeneous** covariate-dependent effects + exact oracle counterfactuals. |
+| Discovery flattened time; wrong Fisher-Z tail; fake "BIC". | **Dynamic** intra/inter DAG; correct Fisher-Z; correct Gaussian BIC. |
+| VAE deconfounder reconstructed Y (outcome leakage). | **Time-Series Deconfounder** over treatment history only; multi-cause caveat documented. |
+| Heuristic metric strings; "89.2% accuracy". | **Unified evaluation suite** with standard, citable metrics. |
+
+**Benchmarks & experiments (implemented).** Two simulators with oracle
+counterfactuals live under `causaltwin/benchmarks/`: the custom longitudinal SCM
+(`synthetic.py`) and the standard PK-PD tumour-growth model (`cancer_simulation.py`,
+Geng et al. 2017 / CRN / Causal Transformer). Both expose exact potential outcomes
+via a known stochastic recursion, since causal-accuracy metrics need both Y(A=1) and
+Y(A=0) per patient — a property no real observational dataset has. Reproducible
+studies live under `experiments/` (`run_synthetic.py`, `run_cancer_sim.py`), the
+latter comparing g-computation against naive and linear S-learner baselines. Oracle
+and recovery contracts are pinned in `tests/test_cancer_sim.py`.
+
+**Planned / not yet implemented**: further external benchmarks (IHDP, ACIC) and
+neural baseline wrappers (CRN, G-Net, Causal Transformer, CEVAE). The legacy
+"System Overview" below describes the original conceptual design; the corrected
+behaviour is the table above plus `README.md`.
+
 ## System Overview
 
 ```

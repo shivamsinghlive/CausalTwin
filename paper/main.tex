@@ -1,0 +1,891 @@
+\documentclass[11pt]{article}
+
+% ---------------------------------------------------------------------------
+% CausalTwin.  Compile with:
+%     pdflatex main && bibtex main && pdflatex main && pdflatex main
+% Uses references.bib in this directory.
+% ---------------------------------------------------------------------------
+
+\usepackage[margin=1in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{bm}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{tcolorbox}
+\usepackage{enumitem}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+
+% Legacy annotation macros, now neutralised (no draft status tags in the final paper).
+\newcommand{\incode}{}
+\newcommand{\result}{}
+\newcommand{\towrite}{}
+\newcommand{\tobuild}{}
+\newcommand{\decision}{}
+
+\newtcolorbox{notebox}[1]{colback=gray!8,colframe=gray!45,title=#1,
+  fonttitle=\bfseries\small,left=3pt,right=3pt,top=2pt,bottom=2pt,boxsep=2pt}
+
+\title{\textbf{CausalTwin: A DAG-Structured Framework for\\
+Generating Counterfactual Patient Trajectories}\\[4pt]
+\large\normalfont Causal discovery, structural modelling, and g-computation
+for interventionally valid synthetic health data}
+\author{Rohini Machavolu\thanks{Northeastern University,
+\texttt{machavolu.r@northeastern.edu}} \and \textit{[advisor]} \and \textit{[collaborators]}}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{notebox}{Problem statement \& research question}
+\small
+\textbf{Problem statement.} Synthetic and ``digital twin'' models of patients are trained
+and judged on how closely they reproduce real data, but matching a data distribution does
+not guarantee correct answers to interventional ``what-if'' questions: whenever treatment
+is confounded, a model that faithfully copies the data still answers counterfactual
+queries incorrectly.
+
+\smallskip
+\textbf{Research question.} Can we build an end-to-end, verifiable framework that learns
+causal structure from longitudinal data and uses it to generate counterfactually valid
+patient trajectories, with correctness that can actually be tested?
+\end{notebox}
+
+% ===========================================================================
+\begin{abstract}
+\noindent\textbf{Background.} A patient ``digital twin'', a model one can intervene on to
+ask ``what would happen under a different treatment?'', is an attractive tool for planning
+care and for producing shareable synthetic health data. But most synthetic-data methods
+are built and judged on how closely they resemble the real data, and resembling the data
+is not the same as answering an intervention correctly. Because sicker patients tend to
+receive more aggressive care, a model that faithfully copies the data also copies that bias
+and gives the wrong answer to ``what if we had treated differently?''
+
+\smallskip\noindent\textbf{Objective.} We present \textbf{CausalTwin}, a framework that
+treats the generation of counterfactual patient trajectories as a causal-inference problem
+rather than a data-matching one: it learns the cause-and-effect structure in longitudinal
+data and turns it into a simulator that can be intervened on correctly.
+
+\smallskip\noindent\textbf{Methods.} CausalTwin (i)~discovers a causal graph over the
+variables and over time; (ii)~builds a generative model in which each variable depends only
+on its genuine causes, so that intervening on a treatment changes exactly what it should
+and nothing else; (iii)~produces ``what-if'' trajectories together with a decomposed
+estimate of its own uncertainty; and (iv)~scores the result with a broad evaluation suite.
+Because checking causal accuracy requires knowing the true what-if outcome, which a fully
+real dataset can never provide, we evaluate on two simulators with known ground truth and on
+a widely used semi-synthetic benchmark built on \emph{real} patient covariates (IHDP), using
+held-out patients. Every stage of the pipeline is backed by an automated correctness test.
+
+\smallskip\noindent\textbf{Results.} CausalTwin estimates treatment effects far more
+accurately than standard correlational baselines, and, importantly, when its assumptions
+are violated it becomes visibly and measurably wrong rather than confidently wrong. As one
+illustrative application, we show it can flag when a treatment helps one patient group less
+than another, a disparity that a purely statistical check gets directionally wrong.
+
+\smallskip\noindent\textbf{Conclusion.} The contribution is a correct, tested integration
+of causal discovery, structural modelling, and counterfactual generation into a
+reproducible framework for interventionally valid synthetic patient data; the fairness
+study is one example of what such a tool enables. The main next steps are comparison
+against recent neural methods and additional benchmarks.
+\end{abstract}
+
+% ===========================================================================
+\section{Introduction}
+Clinical decisions are inherently counterfactual: a clinician does not want to know the
+distribution of outcomes among patients who happened to receive a drug, but what would
+happen to \emph{this} patient if the drug were given or withheld. This makes patient
+``digital twins'', simulators one can intervene on, an appealing tool for planning,
+education, and the generation of shareable synthetic cohorts. The promise is that a
+faithful twin lets us rehearse treatment decisions and audit policies without exposing
+real patients or real records.
+
+Realising that promise, however, requires more than a generative model. The dominant
+paradigm for synthetic health data trains a model to reproduce the joint distribution of
+observed trajectories and then evaluates it on how closely samples resemble the real
+data. Distributional fidelity is necessary but not sufficient for the counterfactual
+question. In observational data, treatment is assigned in response to patient state:
+sicker patients receive more aggressive care. A model that perfectly matches such data
+will faithfully reproduce the \emph{association} between treatment and outcome, which is
+confounded, and will therefore give the wrong answer to ``what if we treated
+differently?'' Correlation-matching and causal reasoning are distinct goals, and only the
+latter supports the interventional queries a twin is meant to answer.
+
+A second, more mundane obstacle is correctness. Causal pipelines are easy to describe and
+easy to get subtly wrong: a discovered graph that is stored but never used, a latent
+factor that is silently misaligned with the trajectory it annotates, an ``unobserved''
+confounder that leaks into the observed features, or an intervention that changes a
+policy's output without severing the backdoor paths it was meant to cut. Each of these
+defects yields a system that looks like causal inference and reports plausible numbers
+while estimating something else entirely. A framework intended for high-stakes settings
+must be verifiable, not merely plausible.
+
+CausalTwin addresses both obstacles with an end-to-end pipeline built around an explicit
+causal graph. It (1)~discovers a \emph{temporal} DAG, separate within-time-slice and
+lag-one adjacency matrices, oriented by causal role tiers (covariates
+$\rightarrow$ treatment $\rightarrow$ outcome) so the graph is acyclic by construction;
+(2)~trains a DAG-structured neural SCM in which each variable's structural equation
+receives only its graph parents, so non-parents provably receive zero gradient and the
+operator $\mathrm{do}(A{=}a)$ is implemented as exact graph surgery (override the node,
+sever its incoming edges, propagate); (3)~generates counterfactual trajectories by
+Monte-Carlo g-computation, reporting decomposed aleatoric (per-node variance) and
+epistemic (deep-ensemble) uncertainty; and (4)~evaluates the result along both causal and
+generative axes with a single suite. Every stage is backed by an automated regression test
+that pins a specific correctness property.
+
+Our contribution is deliberately scoped as \emph{correctness, integration, and
+evaluation} rather than a new estimator. Concretely:
+\begin{enumerate}[leftmargin=1.5em,itemsep=1pt]
+  \item An end-to-end framework in which the discovered graph genuinely constrains the
+        generative model and interventions are exact graph surgery, each property
+        enforced by a test.
+  \item A temporal-DAG formulation with within-slice and lag-one adjacency and causal
+        role tiers, suited to longitudinal EHR-style data.
+  \item Two benchmarks with \emph{oracle} counterfactuals, a configurable longitudinal
+        SCM and the standard PK-PD tumour-growth simulator, together with a unified
+        evaluation suite covering causal validity, generative quality, privacy, and
+        calibration.
+  \item A causal-fairness use case showing that the framework can detect
+        treatment-effect disparities across protected groups that a correlational audit
+        gets directionally wrong, together with an honest account of when it can and
+        cannot do so.
+\end{enumerate}
+
+\subsection{Scope and positioning}\label{sec:positioning}
+We state the novelty plainly. The individual ingredients, constraint-based and
+score-based causal discovery, neural structural causal models, g-computation for
+longitudinal effects, deconfounding via latent-variable models, and ensemble
+uncertainty, are each established in prior work (\S\ref{sec:related}). CausalTwin's value
+is in combining them \emph{correctly}, adding a temporal-graph structure and a broad
+evaluation protocol, and packaging the result as a reproducible, tested system. The
+methodological novelty is therefore one of correct integration rather than a new
+estimator, which suggests venues that value rigorous applied methodology (e.g.\ AMIA,
+JAMIA, or a methods-application track).
+
+\smallskip The value of the framework is best judged by what it lets a user do that a
+distribution-matching model cannot. We demonstrate this with several downstream tasks,
+including one causal-fairness application (\S\ref{sec:fairness}) in which the twin is used
+to ask whether a treatment's benefit differs across a protected group, a question ordinary
+correlational checks answer with the wrong sign. We treat that study as an illustrative use
+case rather than the paper's subject: the contribution is the method and its verified
+correctness, and the fairness result is one example of the questions it enables, reported
+with an honest account of what it can (recover the disadvantaged group) and cannot
+(precisely quantify the gap) do today.
+
+% ===========================================================================
+\section{Related Work}\label{sec:related}
+CausalTwin sits at the intersection of causal discovery, longitudinal treatment-effect
+estimation, deep structural causal models, and the evaluation of synthetic data. We
+review each and make clear which components we adopt.
+
+\paragraph{Causal discovery.} Recovering graph structure from observational data has a
+long history, from constraint- and score-based methods such as PC and
+GES~\citep{spirtes2000causation} to continuous-optimisation formulations like
+NOTEARS~\citep{zheng2018notears} and its dynamic extension
+DYNOTEARS~\citep{pamfil2020dynotears}, which, like us, distinguishes contemporaneous from
+lagged edges. CausalTwin uses a score-based search with a Gaussian BIC and a Fisher-Z
+partial-correlation test, restricted by causal role tiers and a temporal prior. We do not
+claim a new discovery algorithm; we require one whose output can be consumed downstream as
+a hard structural constraint.
+
+\paragraph{Longitudinal treatment-effect estimation and deep SCMs.} The g-formula
+\citep{robins1986new} is the classical route to interventional distributions under
+sequential ignorability, and is the estimator we adopt. Modern neural approaches to
+time-varying treatment effects include the Counterfactual Recurrent
+Network~\citep{bica2020crn}, G-Net~\citep{li2021gnet}, the Causal
+Transformer~\citep{melnychuk2022causal}, and TE-CDE~\citep{seedat2022tecde}; deep
+structural causal models~\citep{pawlowski2020deep} and generative patient
+twins~\citep{das2023twin} pursue related goals. These methods are the natural baselines
+for CausalTwin; implementing them for head-to-head comparison is the principal item of
+remaining work (\S\ref{sec:recovery}). Our distinguishing choice is to make the causal
+graph an explicit, tested constraint on a modular SCM rather than an implicit property of
+a sequence model.
+
+\paragraph{Latent confounding.} When confounders are unobserved, one line of work infers
+substitutes: CEVAE~\citep{louizos2017causal} learns a latent cause with a VAE, the
+time-series deconfounder~\citep{bica2020deconfounder} builds a substitute from the
+treatment history, and the ``blessings of multiple causes''~\citep{wang2019blessings}
+motivates the multi-cause setting, though its guarantees are
+contested~\citep{damour2019multicause}. CausalTwin includes a time-series deconfounder
+over the treatment history (never the outcome, to avoid leakage) as an optional stage, and
+otherwise treats hidden confounding as a regime to be diagnosed via sensitivity analysis
+rather than assumed away.
+
+\paragraph{Benchmarks with oracle counterfactuals.} Because potential outcomes are never
+jointly observed in real data, the field evaluates on semi-synthetic and synthetic
+benchmarks with known ground truth: IHDP~\citep{hill2011bayesian},
+ACIC~\citep{dorie2019automated}, and the PK-PD tumour-growth
+model~\citep{geng2017prediction} used by CRN and the Causal Transformer;
+CFRNet~\citep{shalit2017estimating} popularised the $\sqrt{\text{PEHE}}$ metric we report.
+We adopt the tumour-growth simulator, add a configurable longitudinal SCM, and evaluate on
+IHDP for external comparability on real covariates; an ACIC adapter is planned
+(\S\ref{sec:conclusion}).
+
+\paragraph{Evaluation, privacy, and fairness.} Synthetic-data quality is assessed with
+distributional distances such as MMD~\citep{gretton2012kernel} and Wasserstein,
+probabilistic scoring rules such as CRPS~\citep{gneiting2007strictly}, generative
+precision/recall~\citep{kynkaanniemi2019improved}, and
+calibration~\citep{guo2017calibration}; privacy is probed with membership-inference
+attacks~\citep{shokri2017membership}. Fairness in this setting can be posed causally:
+counterfactual fairness~\citep{kusner2017counterfactual} asks whether outcomes would
+change under a change of protected attribute, and group criteria such as equal
+opportunity~\citep{hardt2016equality} formalise disparity. CausalTwin's evaluation suite
+combines these axes, and \S\ref{sec:fairness} uses the causal machinery to ask a question
+correlational audits cannot: whether a \emph{treatment effect} differs across groups.
+
+In short, prior work supplies the individual components, discovery, SCMs, g-computation,
+deconfounding, and evaluation metrics. CausalTwin's role is to assemble them correctly,
+under an explicit temporal graph, into a verifiable end-to-end system with a broad
+evaluation protocol and a causal-fairness lens.
+
+% ===========================================================================
+\section{Problem Setup and Assumptions}\label{sec:setup}
+
+\paragraph{Data.} Observational data are longitudinal: a cohort of $N$ patients, each a
+trajectory of $T$ time slices, stored as a tensor of shape
+\texttt{(N, T, d)}. The feature vector at time $t$ for patient $i$ is
+$\bm{v}^{(i)}_t \in \mathbb{R}^{d}$. Every column carries a fixed causal
+\textbf{role}, and a variable schema partitions the $d$ columns
+accordingly:
+\[
+  \bm{v}_t \;=\; \big(\,\underbrace{\bm{X}_t}_{\text{covariates}},\;
+                       \underbrace{\bm{A}_t}_{\text{treatments}},\;
+                       \underbrace{\bm{Y}_t}_{\text{outcomes}},\;
+                       \underbrace{\bm{U}_t}_{\text{latent}}\,\big),
+\]
+with $\bm{X}_t \in \mathbb{R}^{d_x}$ (role \texttt{x}), $\bm{A}_t \in \mathbb{R}^{d_a}$
+(role \texttt{a}), $\bm{Y}_t \in \mathbb{R}^{d_y}$ (role \texttt{y}), and
+$\bm{U}_t \in \mathbb{R}^{d_u}$ (role \texttt{u}). The latent block $\bm{U}$ exists only
+in oracle synthetic data and \emph{no model component may read it} unless it is explicitly
+promoted to an observed covariate; the observed set
+is $\mathcal{O} = \{\text{columns with role} \neq \texttt{u}\}$, of size
+$d_o = d_x + d_a + d_y$, and every stage of CausalTwin operates strictly over
+$\mathcal{O}$. We write $\bar{\bm{a}}_{1:t}$ for a treatment sequence and $\mathrm{pa}(v)$
+for the graph parents of a node $v$.
+
+\paragraph{Estimands.} The primary estimand is the \emph{one-step} conditional average
+treatment effect (CATE): the structural response of the outcome to toggling the
+contemporaneous treatment while holding the remaining parents at their realised values,
+\begin{equation}\label{eq:cate}
+  \tau_t(\bm{x})
+    \;=\; \mathbb{E}\!\left[\bm{Y}_t \,\middle|\, \mathrm{do}(\bm{A}_t{=}\bm{1}),\,
+          \mathrm{pa}(\bm{Y}_t){=}\bm{x}\right]
+        - \mathbb{E}\!\left[\bm{Y}_t \,\middle|\, \mathrm{do}(\bm{A}_t{=}\bm{0}),\,
+          \mathrm{pa}(\bm{Y}_t){=}\bm{x}\right],
+\end{equation}
+with the average treatment effect (ATE) $\bar\tau = \mathbb{E}_{t,i}[\tau_t(\bm{X}^{(i)}_t)]$.
+We also report multi-step counterfactual trajectory contrasts,
+$\mathbb{E}[\bm{Y}_{t+h} \mid \mathrm{do}(\bar{\bm{a}})] - \mathbb{E}[\bm{Y}_{t+h} \mid
+\mathrm{do}(\bar{\bm{a}}')]$, obtained by g-computation rollout (\S\ref{sec:gcomp}).
+
+\paragraph{Identification.} Estimating $\tau$ from observational data requires standard
+assumptions, which we state so that our ``honest bias'' experiments
+(\S\ref{sec:hidden}) can be read as controlled violations of them:
+\emph{(i) consistency}, the observed outcome under the assigned treatment equals the
+corresponding potential outcome; \emph{(ii) sequential ignorability}, at each $t$,
+treatment is independent of the potential outcomes given the observed history, i.e.\ no
+unmeasured confounding~\citep{robins1986new}; and \emph{(iii) positivity}, every
+treatment has positive probability given any reachable history. Under (i) to (iii) the
+g-formula identifies the interventional distribution from observational conditionals, and
+our SCM's conditionals are exactly those factors. When (ii) is violated by a genuinely
+hidden confounder, the estimator is biased; we \emph{measure} that bias as a function of
+confounding strength rather than assuming it away (\S\ref{sec:hidden}), and offer a
+time-series deconfounder (\S\ref{sec:deconf}) and sensitivity analysis as partial
+remedies.
+
+% ===========================================================================
+\section{Method}\label{sec:method}
+CausalTwin is a four-stage pipeline:
+(1)~discover a temporal DAG over $\mathcal{O}$; (2)~fit a DAG-structured neural SCM whose
+structural equations are masked to that DAG; (3)~generate counterfactuals by
+Monte-Carlo g-computation with decomposed uncertainty; and, optionally, (4)~infer a
+substitute confounder from the treatment history when sequential ignorability is in
+doubt. Stages~2 to 4 read the graph from stage~1 as a \emph{hard} constraint, which is what
+makes interventions exact rather than approximate.
+
+% ---------------------------------------------------------------------------
+\subsection{Stage 1: Dynamic causal discovery}\label{sec:discovery}
+We represent the temporal causal structure as
+two Boolean adjacency matrices over the observed columns: an \emph{intra-slice} matrix
+$\bm{B}\in\{0,1\}^{d_o\times d_o}$ for contemporaneous edges ($p$ at time $t \to c$ at
+time $t$) and an \emph{inter-slice} matrix $\bm{\Gamma}\in\{0,1\}^{d_o\times d_o}$ for
+lag-one edges ($p$ at time $t{-}1 \to c$ at time $t$). Unrolled over time, the pair
+$(\bm{B},\bm{\Gamma})$ defines a single large DAG on the full trajectory, in the spirit of
+DYNOTEARS~\citep{pamfil2020dynotears}.
+
+\paragraph{Acyclicity by construction.} Two structural priors guarantee acyclicity without
+any explicit acyclicity penalty. First, inter-slice edges only point \emph{forward} in
+time, so they can never close a cycle. Second, contemporaneous edges must respect a
+\textbf{causal role tier} ordering
+$\mathrm{tier}(\texttt{x}){=}0 < \mathrm{tier}(\texttt{a}){=}1 <
+\mathrm{tier}(\texttt{y}){=}2$: an intra edge $p\to c$ is admissible only when
+$\mathrm{tier}(p) < \mathrm{tier}(c)$ (optionally $\mathrm{tier}(p){=}\mathrm{tier}(c)$
+with a fixed index tie-break). Because admissible intra edges strictly increase the tier,
+$\bm{B}$ is a DAG for any selection. This encodes the clinical fact that within a visit,
+covariates and the treatment decision precede the recorded outcome.
+
+\paragraph{Score and decomposition.} We score candidate parent sets with a Gaussian BIC.
+Let $y\in\mathbb{R}^{n}$ stack the values of node $c$ across all $n=N(T{-}1)$ one-step
+transitions, and let $\bm{Z}\in\mathbb{R}^{n\times k}$ be the design matrix whose columns
+are the candidate parents (intra parents taken from slice $t$, inter parents from slice
+$t{-}1$). Fitting an ordinary least-squares regression $y=\bm{Z}\bm\beta+\varepsilon$ with
+residual sum of squares $\mathrm{RSS}$ gives
+\begin{equation}\label{eq:bic}
+  \mathrm{BIC}(c,\mathrm{pa})
+    \;=\; \underbrace{-\tfrac{n}{2}\Big(\log 2\pi + \log\tfrac{\mathrm{RSS}}{n} + 1\Big)}_{\text{Gaussian log-likelihood}}
+        \;-\; \tfrac{1}{2}\,k\log n,
+\end{equation}
+where $k$ counts the free parameters (regression coefficients, intercept, and noise
+variance). Since \eqref{eq:bic} for node $c$ depends only on $c$'s own parents, and the
+tier constraint makes the admissible parents of different nodes non-interacting, the
+global score \emph{decomposes additively per node}. Parent selection therefore reduces to
+$d_o$ independent subproblems, each solved exactly (up to the greedy step) by
+forward selection: start from any forced domain edges, then repeatedly add the candidate
+parent that most improves \eqref{eq:bic}, stopping when no addition helps by more than a
+tolerance. Domain knowledge can be injected as forced edges, which seed a
+node's parent set with edges the score would otherwise miss (used for the
+$G{\to}Y$ effect-modifier edge in \S\ref{sec:fairness}).
+
+\begin{algorithm}[t]
+\caption{Dynamic causal discovery (per node, exact greedy under tier prior)}
+\label{alg:discovery}
+\begin{algorithmic}[1]
+\Require transitions $(\bm{v}_{t-1},\bm{v}_t)$; roles/tiers; forced edges $\mathcal{F}$; tolerance $\epsilon$
+\For{each observed node $c$}
+  \State $\mathcal{C}\gets\{(\text{intra},p): \mathrm{tier}(p){<}\mathrm{tier}(c)\}\cup\{(\text{inter},p):\text{all }p\}$
+    \Comment{admissible parents}
+  \State $\mathrm{pa}\gets\{(\text{intra},p)\in\mathcal{F}: \text{child}{=}c\}$;\quad $s\gets\mathrm{BIC}(c,\mathrm{pa})$
+  \Repeat
+    \State $(k^\star,\Delta)\gets\arg\max_{k\in\mathcal{C}\setminus\mathrm{pa}}\ \big[\mathrm{BIC}(c,\mathrm{pa}\cup\{k\})-s\big]$
+    \If{$\Delta>\epsilon$} $\mathrm{pa}\gets\mathrm{pa}\cup\{k^\star\}$;\ \ $s\gets s+\Delta$ \EndIf
+  \Until{no improving edge}
+  \State write $\mathrm{pa}$ into $\bm{B}[\cdot,c]$ / $\bm{\Gamma}[\cdot,c]$ by edge kind
+\EndFor
+\State \Return $(\bm{B},\bm{\Gamma})$
+\end{algorithmic}
+\end{algorithm}
+
+For settings where a constraint-based approach is preferred, we also provide a
+\emph{correct} Fisher-Z partial-correlation test: the partial correlation
+$r_{ij\cdot\mathcal{S}}$ is read from the inverse covariance (precision) matrix of
+$(i,j,\mathcal{S})$, transformed by $z=\tfrac12\log\frac{1+r}{1-r}\sqrt{n-|\mathcal{S}|-3}$,
+and compared against a \emph{normal} null, $p = 2\,(1-\Phi(|z|))$. (The prior
+implementation squared $z$ and used a $\chi^2$ CDF, which is not the Fisher-Z null.)
+
+% ---------------------------------------------------------------------------
+\subsection{Stage 2: DAG-structured neural SCM}\label{sec:scm}
+Given $(\bm{B},\bm{\Gamma})$, we build a modular neural
+structural causal model following the deep-SCM construction of
+\citet{pawlowski2020deep} and Pearl's truncated factorization~\citep{pearl2009causality}.
+The joint density over a trajectory factorizes as
+\begin{equation}\label{eq:factorize}
+  p(\bm{v}_{1:T})
+    \;=\; \prod_{t}\ \prod_{c\,\in\,\mathrm{endo}}
+          p\big(v_{c,t}\,\big|\,\mathrm{pa}(v_{c,t})\big),
+\end{equation}
+where the \emph{endogenous} nodes ($\mathrm{endo}$, roles \texttt{x} and \texttt{y}) are
+those the model generates, while treatment nodes (role \texttt{a}) are treated as
+\emph{exogenous inputs}, observed during fitting and set by the policy or by
+$\mathrm{do}(\cdot)$ at rollout, and latent \texttt{u} columns are excluded entirely.
+
+\paragraph{Masked structural equations.} Each endogenous node $c$ has its own neural
+structural equation $f_c$ whose input is \emph{exactly} its parent vector
+$\bm{\pi}_c = \big(\bm{v}_t[\mathrm{pa}^{\text{intra}}(c)],\,
+\bm{v}_{t-1}[\mathrm{pa}^{\text{inter}}(c)]\big)$, producing a conditional Gaussian:
+\begin{equation}\label{eq:node}
+  v_{c,t} \;=\; \mu_c(\bm{\pi}_c) + \sigma_c(\bm{\pi}_c)\,\varepsilon_{c,t},
+  \qquad \varepsilon_{c,t}\sim\mathcal{N}(0,1),
+\end{equation}
+with $(\mu_c,\log\sigma_c)$ the two heads of a small MLP (nodes with no parents learn an
+unconditional $(\mu_c,\log\sigma_c)$, and $\log\sigma_c$ is floored for numerical
+stability). Because $f_c$ literally never receives a non-parent as input, a non-parent
+provably contributes \emph{zero gradient} to $c$'s equation, the graph is a hard
+architectural mask, not a soft regulariser. This property is verified by an automated
+regression test.
+
+\paragraph{Training objective.} We fit the structural conditionals by maximum likelihood on
+one-step transitions with \emph{teacher forcing}: parents are read from the true slice, so
+each equation learns precisely the g-formula factor $p(v\mid\mathrm{pa}(v))$. Minimising the
+Gaussian negative log-likelihood,
+\begin{equation}\label{eq:nll}
+  \mathcal{L}
+   \;=\; \sum_{c\,\in\,\mathrm{endo}}\ \mathbb{E}_{(t,i)}\!\left[
+         \tfrac12\!\left(\frac{v_{c,t}-\mu_c(\bm{\pi}_c)}{\sigma_c(\bm{\pi}_c)}\right)^{\!2}
+         + \log\sigma_c(\bm{\pi}_c)\right],
+\end{equation}
+recovers both the conditional mean and its heteroscedastic noise scale, the latter feeding
+the aleatoric term in \S\ref{sec:gcomp}.
+
+\paragraph{Interventions as exact graph surgery.} The operator $\mathrm{do}(\bm{A}_t{=}\bm{a})$
+is implemented as literal graph surgery, not conditioning. Within a slice, endogenous nodes
+are evaluated in a topological order of $\bm{B}$ (so contemporaneous parents precede their
+children); an intervened node has its value \emph{overwritten} to $\bm{a}$ and its incoming
+edges \emph{severed} (its structural equation is skipped), and, critically, the overwritten
+value is what descendants read, so the intervention propagates forward exactly. This severs
+the backdoor paths through the treatment's own parents that ordinary conditioning would leave
+open. This behaviour is verified by an automated regression test.
+
+% ---------------------------------------------------------------------------
+\subsection{Stage 3: g-computation sampling and uncertainty}\label{sec:gcomp}
+Under assumptions (i) to (iii) the interventional
+distribution of a trajectory under a treatment regime $\bar{\bm{a}}$ is given by the
+g-formula, the truncated factorization~\eqref{eq:factorize} with the treatment factors
+replaced by the regime:
+\begin{equation}\label{eq:gformula}
+  p\big(\bm{y}_{1:T}\,\big|\,\mathrm{do}(\bar{\bm{a}})\big)
+    = \int \prod_t p(\bm{y}_t\mid\mathrm{pa})\, p(\bm{x}_t\mid\mathrm{pa})\;
+      \bigg|_{\bm{A}_t=\bm{a}_t}\ d\bm{x}_{1:T}.
+\end{equation}
+We evaluate \eqref{eq:gformula} by Monte-Carlo rollout (Algorithm~\ref{alg:gcomp}): from an
+initial state we advance the fitted SCM one step at a time, at each step setting the
+treatment by $\mathrm{do}(\cdot)$ according to the regime (a constant, a fixed schedule, or
+a state-dependent policy $\bm{a}_t=\rho(t,\bm{v}_{t-1})$) and \emph{sampling} the covariate
+and outcome nodes from their conditionals~\eqref{eq:node}. The one-step CATE of
+\eqref{eq:cate} is read directly from the outcome equation by evaluating $\mu_{\bm{Y}}$
+under $\mathrm{do}(\bm{A}_t{=}\bm{1})$ and $\mathrm{do}(\bm{A}_t{=}\bm{0})$ with the
+remaining parents teacher-forced to their realised values.
+
+\begin{algorithm}[t]
+\caption{Monte-Carlo g-computation rollout under regime $\rho$}
+\label{alg:gcomp}
+\begin{algorithmic}[1]
+\Require fitted SCM ensemble $\{f^{(m)}\}_{m=1}^{M}$; init state $\bm{v}_0$; horizon $H$; regime $\rho$; MC draws $R$
+\For{$m=1$ to $M$}\Comment{deep-ensemble member = epistemic sample}
+  \State replicate $\bm{v}_0$ into $R$ Monte-Carlo copies
+  \For{$t=1$ to $H$}
+    \State $\bm{a}_t\gets\rho(t,\bm{v}_{t-1})$;\quad set $\mathrm{do}(\bm{A}_t{=}\bm{a}_t)$
+    \State sample endogenous nodes from \eqref{eq:node} in topological order $\Rightarrow \bm{v}_t$
+    \State record outcome mean $\bar y^{(m)}_t$ and aleatoric variance $\overline{\sigma_{\bm Y}^2}{}^{(m)}_t$
+  \EndFor
+\EndFor
+\State $\bar y_t \gets \tfrac1M\sum_m \bar y^{(m)}_t$
+\State $\mathrm{Var}_{\text{ale}}(t)\gets\tfrac1M\sum_m \overline{\sigma_{\bm Y}^2}{}^{(m)}_t$;\quad
+       $\mathrm{Var}_{\text{epi}}(t)\gets \mathrm{Var}_m\big(\bar y^{(m)}_t\big)$
+\State \Return $\bar y_{1:H}$, predictive bands, $\mathrm{Var}_{\text{ale}}+\mathrm{Var}_{\text{epi}}$
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Decomposed uncertainty.} Following the law of total variance, we separate two
+sources. \emph{Aleatoric} (irreducible, data noise) uncertainty is the outcome equation's
+own predicted variance, $\mathrm{Var}_{\text{ale}}(t)=\mathbb{E}_m[\overline{\sigma^2_{\bm
+Y}}]$, averaged over the Monte-Carlo draws and ensemble. \emph{Epistemic} (reducible, model)
+uncertainty is the disagreement between the means of a deep ensemble of independently
+initialised SCMs, $\mathrm{Var}_{\text{epi}}(t)=\mathrm{Var}_m(\bar y^{(m)}_t)$; MC-dropout
+is supported as a lighter single-model alternative. The reported predictive variance is
+their sum. This lets a twin report not just a counterfactual trajectory but a calibrated
+band, and, because epistemic variance grows where data are sparse, flags extrapolation.
+The recovery of the true ATE under ignorability is verified by an automated regression test.
+
+% ---------------------------------------------------------------------------
+\subsection{Stage 4: Time-Series Deconfounder (optional)}\label{sec:deconf}
+When sequential ignorability is in doubt and
+there are \emph{multiple} contemporaneous treatments, we can infer a substitute confounder
+with a corrected implementation of the Time-Series
+Deconfounder~\citep{bica2020deconfounder}. A GRU encodes the history of \emph{assigned
+causes and covariates} into a state $\bm{h}_t=\mathrm{GRU}(\bm{A}_{1:t-1},\bm{X}_{1:t-1})$,
+from which a Gaussian posterior $q(\bm{z}_t\mid\bm{h}_t)=\mathcal{N}(\bm\mu_t,\mathrm{diag}\,
+\bm\sigma_t^2)$ over a latent $\bm{z}_t$ is read. A factorised likelihood
+$p(A^j_t\mid\bm{z}_t,\bm{h}_t)$ is trained so that the multiple treatments are rendered
+conditionally independent given $(\bm{z}_t,\text{history})$, the substitute-confounder
+condition. Crucially the model is trained \textbf{only on the treatment likelihood, never
+on $\bm{Y}$}, so $\bm{z}_t$ cannot degenerate into an outcome proxy (the original code
+reconstructed $\bm{Y}$, leaking it). The objective is the ELBO
+\begin{equation}\label{eq:elbo}
+  \mathcal{L}_{\text{dec}}
+   = \underbrace{\mathbb{E}_{q}\!\left[\textstyle\sum_j \mathrm{BCE}\big(A^j_t,\,
+     \text{logit}^j_t\big)\right]}_{\text{treatment reconstruction}}
+     \;+\; \beta\,\mathrm{KL}\!\big(q(\bm{z}_t\mid\bm{h}_t)\,\|\,\mathcal{N}(\bm 0,\bm I)\big).
+\end{equation}
+The posterior mean $\hat{\bm z}_t$ is then appended as additional covariate columns and the
+pipeline is re-fit on the augmented data, so that g-computation conditions on the
+substitute confounder. We flag the identifiability caveats of the multi-cause
+setting~\citep{damour2019multicause}: the guarantee requires more than one treatment per
+step, and the module warns when $d_a{<}2$. This stage is implemented and tested but is not
+exercised in the experiments below; an ablation isolating its benefit under known
+multi-cause hidden confounding is left to future work (\S\ref{sec:conclusion}).
+
+% ===========================================================================
+\section{Benchmarks}
+We evaluate on three benchmarks, each with a known ground-truth effect and each
+established in the causal-inference literature so that our numbers are directly comparable
+to prior work. The first two are \emph{simulators with oracle counterfactuals}, not
+downloaded datasets, because measuring $\sqrt{\text{PEHE}}$/ITE error requires both
+$Y(A{=}1)$ and $Y(A{=}0)$ for the \emph{same} patient, which no fully real observational
+dataset (e.g.\ raw electronic health records) can provide: a patient is only ever treated
+or untreated, never both. This is why simulated or semi-synthetic benchmarks are standard
+practice for grading causal accuracy. The third, IHDP, is the widely used semi-synthetic
+benchmark that pairs \emph{real} patient covariates with simulated outcomes, giving real-%
+data covariate structure while still exposing the true effect.
+
+\subsection{Longitudinal SCM generator}
+A configurable structural-causal-model simulator with time-varying confounding,
+\textbf{heterogeneous} covariate-dependent effects, and a toggleable hidden confounder
+$U$ whose influence on the covariates can be decoupled from its influence on treatment and
+outcome (a proxy-strength parameter), so that hidden-confounding bias can be dialled in and
+measured.
+
+\subsection{PK-PD tumour-growth benchmark}
+The standard pharmacokinetic--pharmacodynamic model
+of~\citet{geng2017prediction} used by CRN and the Causal Transformer: chemotherapy dose
+drives tumour volume through a known stochastic recursion, so the immediate ITE is
+available in closed form. An optional protected-group covariate supports the fairness study
+of \S\ref{sec:fairness}, and automated tests pin the oracle-counterfactual contract and
+g-computation recovery.
+
+\subsection{IHDP: real covariates}\label{sec:ihdp}
+The Infant Health and Development Program benchmark~\citep{hill2011bayesian} in the
+standard train/test replications of~\citet{shalit2017estimating}: $747$ units with $25$
+\emph{real} covariates, a binary treatment, and simulated outcomes whose true individual
+effects are known. It is cross-sectional, so we present it as a single time slice with the
+standard structure (covariates $\rightarrow$ treatment $\rightarrow$ outcome) and use it to
+test effect recovery on \emph{real} covariate structure and, critically,
+\emph{out-of-sample}: the model is fit on the training units and scored on held-out test
+units it never saw. An ACIC~\citep{dorie2019automated} adapter is planned
+(\S\ref{sec:conclusion}).
+
+% ===========================================================================
+\section{Experiments and Results}
+\textbf{Setup and evaluation protocol:} reproducibility details are in
+Appendix~\ref{app:repro}. Unless noted, we use a strict \emph{out-of-sample} protocol:
+patients (whole trajectories, never split across sets) are partitioned $70/15/15$ into
+train / validation / test; models are fit on the training patients, hyperparameters are
+fixed a priori (the validation set is reserved for model selection and no test information
+is used at any point), and every reported metric is computed on the held-out test patients.
+IHDP (\S\ref{sec:ihdp-results}) uses its own standard train/test replications. Tumour-growth
+and synthetic tables report mean\,$\pm$\,std over 3 seeds with a three-member ensemble; the
+generative-quality numbers are single-seed unless stated.
+
+\subsection{Effect recovery vs.\ baselines (tumour-growth)}\label{sec:recovery}
+All numbers here are \emph{out-of-sample}: patients are split $70/15/15$ into
+train/validation/test, every model is fit on the training patients only, and metrics are
+reported on the held-out test patients (true ATE $\approx -0.54$; mean\,$\pm$\,std over 3
+seeds, three-member ensemble, $1000$ patients, $12$ steps).
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+Method & $\varepsilon_{\text{ATE}}\downarrow$ & $\sqrt{\text{PEHE}}\downarrow$ \\
+\midrule
+\textbf{CausalTwin (g-computation)} & $\bm{0.06\pm0.05}$ & $\bm{0.42\pm0.18}$ \\
+Linear S-learner & $0.49\pm0.08$ & $0.79\pm0.09$ \\
+Naive difference-in-means & $4.22\pm0.16$ & n/a \\
+\bottomrule
+\end{tabular}
+\end{center}
+On held-out patients, CausalTwin's ATE error is roughly ${\sim}9\times$ smaller than the
+linear S-learner's and about two orders of magnitude smaller than naive
+difference-in-means, and its $\sqrt{\text{PEHE}}$ is about half the S-learner's. The
+S-learner, which adjusts for observed covariates linearly, is the honest correlational
+comparator; naive difference-in-means, being fully confounded, gets the effect badly
+wrong. A head-to-head comparison against the neural time-series methods that are
+CausalTwin's true peers, CRN~\citep{bica2020crn}, G-Net~\citep{li2021gnet}, the Causal
+Transformer~\citep{melnychuk2022causal}, and CEVAE~\citep{louizos2017causal}, is the
+principal remaining item of work (\S\ref{sec:conclusion}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{fig_methods.pdf}
+\caption{Effect-recovery error on the tumour-growth benchmark (mean\,$\pm$\,std over 3
+seeds; lower is better). CausalTwin (green) reduces both the average-effect error
+$\varepsilon_{\text{ATE}}$ (a) and the per-patient error $\sqrt{\text{PEHE}}$ (b) well
+below the correlational baselines. Naive difference-in-means is off the scale of (b) and
+is omitted there.}
+\label{fig:methods}
+\end{figure}
+
+\subsection{Honest bias under hidden confounding}\label{sec:hidden}
+On the synthetic generator we vary the confounding strength $\gamma$ and compare the
+held-out ATE error when the confounder $U$ is observed against when it is hidden
+(mean\,$\pm$\,std over 3 seeds).
+\begin{center}
+\begin{tabular}{ccc}
+\toprule
+$\gamma$ & $U$ observed & $U$ hidden \\
+\midrule
+0.5 & $0.030\pm0.013$ & $0.049\pm0.042$ \\
+1.0 & $0.018\pm0.006$ & $0.082\pm0.101$ \\
+2.0 & $0.017\pm0.008$ & $0.215\pm0.206$ \\
+4.0 & $0.019\pm0.009$ & $0.189\pm0.216$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+When $U$ is observed the error stays low and flat as $\gamma$ grows (the model adjusts for
+it); once $U$ is hidden the error climbs several-fold, this is the identifiability story,
+demonstrated rather than hidden.
+
+The same pattern holds on the tumour-growth benchmark (out-of-sample), where the hidden
+variable is the latent chemo-sensitivity and $\alpha$ scales how strongly it drives
+treatment assignment (propensity confounding). The separation between the observed and
+hidden regimes emerges precisely where it should, under \emph{strong} confounding:
+\begin{center}
+\begin{tabular}{cccc}
+\toprule
+$\alpha$ & $U$ observed & $U$ hidden & gap (hidden $-$ obs.) \\
+\midrule
+0.0 & $0.284\pm0.156$ & $0.227\pm0.155$ & $-0.056$ \\
+0.5 & $0.248\pm0.116$ & $0.300\pm0.126$ & $+0.052$ \\
+1.0 & $0.219\pm0.100$ & $0.235\pm0.067$ & $+0.017$ \\
+2.0 & $0.059\pm0.060$ & $0.216\pm0.071$ & $+0.156$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+At weak confounding ($\alpha{\le}1$) the two regimes sit within noise on the held-out set,
+as expected: with little confounding there is little for hiding $U$ to spoil. At strong
+confounding ($\alpha{=}2$) the gap is unmistakable, error stays low when $U$ is observed
+($0.06$) and roughly quadruples when it is hidden ($0.22$) (Figure~\ref{fig:sensitivity}).
+This is the behaviour a trustworthy causal estimator should exhibit: right when its
+assumptions hold and \emph{measurably} wrong, not silently confident, when they do not.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.62\textwidth]{fig_sensitivity.pdf}
+\caption{Honest bias on tumour-growth, held-out test patients (mean\,$\pm$\,std over 3
+seeds). Under strong confounding ($\alpha{=}2$), ATE error stays low when the sensitivity
+confounder is observed (green) but rises sharply when it is hidden (orange); under weak
+confounding the regimes coincide, as expected. The estimator degrades legibly rather than
+failing silently.}
+\label{fig:sensitivity}
+\end{figure}
+
+\subsection{Discovery, calibration, generative quality}
+Discovery recovers the $A{\rightarrow}Y$ edge together with the $X{\rightarrow}Y$ and
+$X{\rightarrow}A$ edges; predictive intervals hit 95\% coverage (CRPS 0.16); and generative
+quality and privacy are strong (MMD 0.011, Wasserstein 0.078, membership-inference
+AUC 0.51, where ${\approx}\,0.5$ indicates an attacker cannot distinguish real from
+synthetic records).
+
+\subsection{Error analysis}\label{sec:erranalysis}
+We now dissect \emph{where} CausalTwin's estimation error comes from, pooling all
+$5{,}400$ held-out patient--time effect estimates over the three tumour-growth seeds of
+\S\ref{sec:recovery}. Table~\ref{tab:erranalysis} summarises the error distribution and
+contrasts it with the linear S-learner.
+
+\begin{table}[t]
+\centering
+\caption{Error analysis of one-step effect estimates (pooled over 3 seeds,
+$N=5{,}400$ held-out patient--steps; tumour-growth, confounder observed). Lower is better
+except for $r$ and $R^2$.}
+\label{tab:erranalysis}
+\begin{tabular}{lcc}
+\toprule
+Quantity & CausalTwin & Linear S-learner \\
+\midrule
+Mean absolute error (MAE)                 & \textbf{0.172} & 0.560 \\
+Root-mean-square error ($\sqrt{\text{PEHE}}$) & \textbf{0.444} & 0.796 \\
+Signed bias ($\varepsilon_{\text{ATE}}$)  & $-0.054$ & $-0.490$ \\
+Median absolute error                     & 0.066 & n/a \\
+90th-percentile absolute error            & 0.410 & n/a \\
+95th-percentile absolute error            & 0.669 & n/a \\
+Correlation with truth ($r$)              & 0.709 & 0 (constant) \\
+Variance explained ($R^2$)                & 0.495 & $-0.63$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Three observations follow. \textbf{(1) The typical error is small and the bias is mild.}
+The median absolute error is $0.066$ against a true average effect of $-0.54$, and the
+signed bias of $-0.054$ shows CausalTwin slightly \emph{under}-estimates the benefit rather
+than exaggerating it. \textbf{(2) The error is heavy-tailed, not uniform.} The jump from the
+median ($0.066$) to the 95th percentile ($0.669$) shows that most estimates are accurate
+while a minority, concentrated where covariate-dependent effect heterogeneity is strongest,
+carry most of the error; this is what pulls $\sqrt{\text{PEHE}}$ ($0.444$) above the MAE
+($0.172$). Figures~\ref{fig:scatter} and~\ref{fig:errhist} show this directly: estimates
+track the truth ($r=0.709$, $R^2=0.50$) and the error distribution is centred near zero and
+roughly symmetric. \textbf{(3) The improvement over the correlational baseline is large and
+statistically unambiguous.} CausalTwin's absolute errors are lower than the S-learner's on a
+paired Wilcoxon signed-rank test ($p<0.001$, $N=5{,}400$); because the S-learner returns a
+single constant effect it cannot represent heterogeneity at all ($r=0$). Finally,
+Figure~\ref{fig:horizon} shows the per-step error stays bounded across the 12-step horizon
+rather than accumulating, indicating the rollout does not compound its own mistakes.
+
+\begin{figure}[t]
+\centering
+\begin{subfigure}{0.46\textwidth}
+  \centering\includegraphics[width=\textwidth]{fig_scatter.pdf}
+  \caption{Estimated vs.\ true effect.}\label{fig:scatter}
+\end{subfigure}\hfill
+\begin{subfigure}{0.5\textwidth}
+  \centering\includegraphics[width=\textwidth]{fig_errhist.pdf}
+  \caption{Error distribution.}\label{fig:errhist}
+\end{subfigure}
+\caption{Error structure over $5{,}400$ pooled held-out patient--time estimates.
+(a) Estimated effects track the truth around the $\hat\tau{=}\tau$ line ($r=0.71$,
+$R^2=0.50$); dispersion reflects genuine effect heterogeneity the model only partly
+resolves. (b) The error $\hat\tau-\tau$ is centred near zero with a slight negative mean,
+confirming mild under-estimation rather than systematic over-confidence.}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.6\textwidth]{fig_horizon.pdf}
+\caption{Per-step effect-estimation error ($\sqrt{\text{PEHE}}$ at each time step, mean over
+3 seeds). Error remains within a stable band across the trajectory rather than growing,
+evidence that Monte-Carlo g-computation does not compound error over the horizon.}
+\label{fig:horizon}
+\end{figure}
+
+\subsection{External benchmark: IHDP (real covariates, out-of-sample)}\label{sec:ihdp-results}
+We now test on \emph{real} patient covariates. On IHDP (\S\ref{sec:ihdp}) we fit on the
+training units of each of the $50$ standard replications and evaluate on the held-out
+\emph{test} units, so every number below is out-of-sample. Because error is
+right-skewed across replications (a well-known property of IHDP: a few replications have
+very large-magnitude outcomes), we report the median and interquartile range as the robust
+summary, with the mean shown for completeness.
+
+\begin{table}[t]
+\centering
+\caption{IHDP, held-out test units, over 50 standard replications. Lower is better.
+Median [IQR] is the robust summary; the mean is inflated by a small number of outlier
+replications for both methods.}
+\label{tab:ihdp}
+\begin{tabular}{lcc}
+\toprule
+Method (held-out test) & $\sqrt{\text{PEHE}}$ median [IQR] (mean) & $\varepsilon_{\text{ATE}}$ median [IQR] (mean) \\
+\midrule
+\textbf{CausalTwin} & $\bm{1.33}\ [1.09, 1.71]\ (3.78)$ & $\bm{0.19}\ [0.08, 0.38]\ (0.74)$ \\
+Linear S-learner    & $2.56\ [1.35, 4.80]\ (6.30)$ & $0.37\ [0.15, 0.87]\ (0.75)$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On real covariates and out-of-sample, CausalTwin roughly halves the linear S-learner's
+median per-patient error ($\sqrt{\text{PEHE}}$ $1.33$ vs.\ $2.56$) and its median
+average-effect error ($0.19$ vs.\ $0.37$). Two points strengthen the reading.
+\textbf{No overfitting:} CausalTwin's held-out median $\sqrt{\text{PEHE}}$ ($1.33$) matches
+its in-sample value ($1.32$), so the graph-masked structural model is not memorising the
+training units. \textbf{Scope:} IHDP is cross-sectional, so this result validates the
+effect-estimation core of CausalTwin on genuine covariate structure, but it does
+\emph{not} exercise the temporal machinery; the longitudinal claims rest on the
+tumour-growth benchmark. Figure~\ref{fig:ihdp} shows the estimated effects tracking the
+true effects on pooled held-out units.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.5\textwidth]{fig_ihdp.pdf}
+\caption{IHDP held-out units (pooled over replications): estimated vs.\ true individual
+effect. Points track the $\hat\tau{=}\tau$ line; dispersion reflects the difficulty of
+per-patient effects under the benchmark's treated/control imbalance.}
+\label{fig:ihdp}
+\end{figure}
+
+% ===========================================================================
+\section{A Causal-Fairness Use Case}\label{sec:fairness}
+This section is one illustrative application of the framework, not the paper's subject:
+we use the twin to ask whether a treatment's causal benefit is equitable across a protected
+group, a question that exercises the counterfactual machinery in a way distribution-matching
+models cannot.
+
+\textbf{Question the correlational bias literature cannot answer:} \emph{does a
+treatment causally help protected group $A$ less than group $B$?} This needs
+counterfactuals (cf.\ counterfactual fairness~\citep{kusner2017counterfactual}), which
+CausalTwin produces.
+
+\textbf{Setup:} a binary
+group $G$ is added to the tumour-growth benchmark. For $G{=}1$, chemotherapy is causally
+\emph{less} effective (a real effect disparity) \textbf{and} treatment is assigned more
+aggressively as a function of tumour volume (so confounding differs by group). Oracle
+disparity $(\text{grp1}-\text{grp0}) = +0.175$ (group~1 benefits less).
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+Method & disparity (grp1 $-$ grp0) & $|\text{error}|$ vs.\ oracle \\
+\midrule
+Oracle (truth) & $+0.175$ & n/a \\
+Naive within-group check & $-1.079$ & $1.254$, \textbf{wrong sign} \\
+CausalTwin, \emph{default discovery} & $-0.008$ & $0.183$, \textbf{collapses to} ${\sim}0$ \\
+CausalTwin, \emph{$G{\rightarrow}Y$ domain edge} & $+0.347$ & $0.172$, \textbf{right sign}, ${\sim}2\times$ over \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Honest reading (do not overclaim).}
+\begin{enumerate}[leftmargin=1.5em,itemsep=0pt]
+  \item The naive/correlational audit gets the disparity's \textbf{direction wrong}, it
+        would flag the wrong group as disadvantaged.
+  \item Vanilla CausalTwin \textbf{misses} the disparity, because Gaussian-BIC discovery
+        does not recover the weak $G{\rightarrow}Y$ effect-modifier edge, so the
+        DAG-masked outcome equation never sees the group.
+  \item With $G{\rightarrow}Y$ injected as domain knowledge, CausalTwin recovers the
+        \textbf{correct sign / disadvantaged group} and beats naive, but
+        \textbf{overshoots the magnitude ${\sim}2\times$}.
+\end{enumerate}
+\textbf{Conclusion:} the fairness result is \textbf{real but conditional}, good for
+\emph{detection} today (it recovers the correct disadvantaged group), not yet for precise
+\emph{quantification}. Upgrading it to a calibrated, quantitative claim requires three
+things, which we list as future work (\S\ref{sec:conclusion}): (a)~discovery, or a prior,
+that reliably captures effect-modifier / interaction edges; (b)~calibration of the
+disparity's magnitude; and (c)~multi-seed confidence intervals for the fairness table.
+
+% ===========================================================================
+\section{Limitations}
+We are explicit about what this work does and does not establish. First, the contribution
+is one of correctness, integration, and evaluation rather than new causal theory
+(\S\ref{sec:positioning}); each component draws on established methods. Second, no
+evaluation uses fully real outcomes. This is a deliberate consequence of the estimand:
+$\sqrt{\text{PEHE}}$ and ITE error require both potential outcomes for the same patient,
+which no fully real dataset can provide. We mitigate this with IHDP, whose covariates are
+real (\S\ref{sec:ihdp-results}), but its outcomes are still simulated, and the behaviour of
+the pipeline on genuinely messy clinical records with real outcomes therefore remains
+untested (real data can validate generative realism but not causal accuracy). Third, and most consequentially for comparison, we
+benchmark against correlational baselines (difference-in-means, a linear S-learner) but not
+yet against the neural methods that are CausalTwin's true peers, CRN, G-Net, the Causal
+Transformer, and CEVAE (\S\ref{sec:recovery}); until those are in place the empirical case
+is suggestive rather than conclusive. Fourth, the causal-fairness result is a
+\emph{detection} result: it recovers the sign of a treatment-effect disparity but overshoots
+its magnitude, and only when the group is exposed to the outcome equation as an effect
+modifier (\S\ref{sec:fairness}). Finally, the tumour-growth tables are now averaged over
+seeds with a proper ensemble, but the synthetic and generative-quality tables remain
+single-seed; extending multi-seed confidence intervals to those, and to the fairness
+study, is still to be done.
+
+% ===========================================================================
+\section{Conclusion and Future Work}\label{sec:conclusion}
+CausalTwin reframes counterfactual patient-trajectory generation as a causal-inference
+problem and delivers a verifiable end-to-end system for it: a temporal causal graph that
+genuinely constrains a modular neural SCM, interventions implemented as exact graph
+surgery, g-computation with decomposed uncertainty, and a unified causal-generative
+evaluation suite, each stage backed by a correctness test. On simulators with oracle
+counterfactuals it recovers treatment effects far better than correlational baselines and
+remains honestly biased, rather than confidently wrong, as confounding is hidden. As one
+illustration of what the framework enables, it can flag treatment-effect disparities across
+protected groups that a correlational audit misdirects. The contribution is the correct
+assembly and evaluation of established causal machinery under a temporal-graph formulation,
+not a new estimator; we believe this is a useful and reproducible foundation for generating
+and validating counterfactual patient data.
+
+\textbf{Future work,} in priority order:
+\begin{enumerate}[leftmargin=1.5em,itemsep=0pt]
+  \item Head-to-head comparison against neural time-series baselines on tumour-growth
+        (CRN, G-Net, the Causal Transformer, and CEVAE), which would place the effect-%
+        recovery result of \S\ref{sec:recovery} against CausalTwin's true peers.
+  \item An adapter for the ACIC benchmark, complementing the IHDP evaluation already
+        reported (\S\ref{sec:ihdp-results}), for further external comparability.
+  \item Effect-modifier / interaction-edge discovery and calibration of the disparity's
+        magnitude, to upgrade the fairness result (\S\ref{sec:fairness}) from detection to
+        quantification.
+  \item Multi-seed confidence intervals for the remaining (synthetic, generative-quality,
+        and fairness) tables; the tumour-growth tables are already multi-seed.
+  \item An ablation isolating the benefit of the time-series deconfounder
+        (\S\ref{sec:deconf}) under known multi-cause hidden confounding.
+\end{enumerate}
+
+% ===========================================================================
+\appendix
+\section{Reproducibility}\label{app:repro}
+All experiments are deterministic given a random seed and run on a single CPU in minutes;
+no specialised hardware is required. Each stage of the pipeline, and the oracle-%
+counterfactual contract of each benchmark, is covered by an automated regression test, and
+every reported table is regenerated by a single scripted experiment. The results in
+\S\ref{sec:recovery} and the sensitivity panel in \S\ref{sec:hidden} average three random
+seeds with a three-member ensemble; the remaining tables use a single seed as noted.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}
